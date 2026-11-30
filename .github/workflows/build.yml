@@ -1,0 +1,1043 @@
+name: Build GameVault APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Projektdateien erzeugen
+        run: |
+          cat > settings.gradle <<'GVEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "GameVault"
+          include ':app'
+          GVEOF
+          cat > build.gradle <<'GVEOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          GVEOF
+          cat > gradle.properties <<'GVEOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          GVEOF
+          mkdir -p app
+          cat > app/build.gradle <<'GVEOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.gamevault.quest'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.gamevault.quest"
+                  minSdk 30
+                  targetSdk 32
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+                  encoding 'UTF-8'
+              }
+          }
+          GVEOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'GVEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="GameVault"
+                  android:allowBackup="false"
+                  android:requestLegacyExternalStorage="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density|uiMode|smallestScreenSize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".MoverService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+              </application>
+          </manifest>
+          GVEOF
+          mkdir -p app/src/main/java/com/gamevault/quest
+          cat > app/src/main/java/com/gamevault/quest/Vault.java <<'GVEOF'
+          package com.gamevault.quest;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.os.Environment;
+          import android.os.storage.StorageManager;
+          import android.os.storage.StorageVolume;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Locale;
+
+          final class Vault {
+              static final String VAULT_DIR = "GameVault";
+
+              static class Game {
+                  String pkg;
+                  String label;
+                  List<String> paths = new ArrayList<>();
+              }
+
+              static class Cancelled extends IOException {
+                  Cancelled() {
+                      super("Abgebrochen");
+                  }
+              }
+
+              static class Tracker {
+                  long total;
+                  long done;
+                  String current = "";
+                  long lastUi;
+                  Runnable onUpdate;
+
+                  void add(long n, String name) throws Cancelled {
+                      if (MoverService.cancel) throw new Cancelled();
+                      done += n;
+                      current = name;
+                      long now = System.currentTimeMillis();
+                      if (now - lastUi > 400) {
+                          lastUi = now;
+                          if (onUpdate != null) onUpdate.run();
+                      }
+                  }
+              }
+
+              // ---------- Konfiguration ----------
+
+              static SharedPreferences sp(Context c) {
+                  return c.getSharedPreferences("gv", Context.MODE_PRIVATE);
+              }
+
+              static List<Game> games(Context c) {
+                  List<Game> out = new ArrayList<>();
+                  try {
+                      JSONArray a = new JSONArray(sp(c).getString("games", "[]"));
+                      for (int i = 0; i < a.length(); i++) {
+                          JSONObject o = a.getJSONObject(i);
+                          Game g = new Game();
+                          g.pkg = o.getString("pkg");
+                          g.label = o.optString("label", g.pkg);
+                          JSONArray p = o.getJSONArray("paths");
+                          for (int j = 0; j < p.length(); j++) g.paths.add(p.getString(j));
+                          out.add(g);
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return out;
+              }
+
+              static void saveGames(Context c, List<Game> list) {
+                  try {
+                      JSONArray a = new JSONArray();
+                      for (Game g : list) {
+                          JSONObject o = new JSONObject();
+                          o.put("pkg", g.pkg);
+                          o.put("label", g.label);
+                          JSONArray p = new JSONArray();
+                          for (String s : g.paths) p.put(s);
+                          o.put("paths", p);
+                          a.put(o);
+                      }
+                      sp(c).edit().putString("games", a.toString()).apply();
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              static Game find(Context c, String pkg) {
+                  for (Game g : games(c)) if (g.pkg.equals(pkg)) return g;
+                  return null;
+              }
+
+              static void update(Context c, Game g) {
+                  List<Game> list = games(c);
+                  for (int i = 0; i < list.size(); i++) {
+                      if (list.get(i).pkg.equals(g.pkg)) {
+                          list.set(i, g);
+                          saveGames(c, list);
+                          return;
+                      }
+                  }
+                  list.add(g);
+                  saveGames(c, list);
+              }
+
+              static void remove(Context c, String pkg) {
+                  List<Game> list = games(c);
+                  for (int i = list.size() - 1; i >= 0; i--) if (list.get(i).pkg.equals(pkg)) list.remove(i);
+                  saveGames(c, list);
+              }
+
+              static void setPending(Context c, String pkg, String action) {
+                  sp(c).edit().putString("pending", pkg + "|" + action).apply();
+              }
+
+              static void clearPending(Context c) {
+                  sp(c).edit().remove("pending").apply();
+              }
+
+              // ---------- USB ----------
+
+              static List<File> usbVolumes(Context c) {
+                  List<File> out = new ArrayList<>();
+                  try {
+                      StorageManager sm = (StorageManager) c.getSystemService(Context.STORAGE_SERVICE);
+                      for (StorageVolume v : sm.getStorageVolumes()) {
+                          if (v.isPrimary()) continue;
+                          if (!Environment.MEDIA_MOUNTED.equals(v.getState())) continue;
+                          File d = v.getDirectory();
+                          if (d != null) out.add(d);
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  if (out.isEmpty()) {
+                      File[] l = new File("/storage").listFiles();
+                      if (l != null) {
+                          for (File f : l) {
+                              String n = f.getName();
+                              if (n.equals("emulated") || n.equals("self") || !f.isDirectory()) continue;
+                              out.add(f);
+                          }
+                      }
+                  }
+                  return out;
+              }
+
+              static String fmt(long b) {
+                  if (b >= (1L << 30)) return String.format(Locale.US, "%.1f GB", b / 1073741824.0);
+                  if (b >= (1L << 20)) return (b >> 20) + " MB";
+                  return (b >> 10) + " KB";
+              }
+
+              // ---------- Verschieben ----------
+
+              static long treeSize(File f) {
+                  if (f.isFile()) return f.getName().endsWith(".vpart") ? 0 : f.length();
+                  long s = 0;
+                  File[] l = f.listFiles();
+                  if (l != null) for (File x : l) s += treeSize(x);
+                  return s;
+              }
+
+              /** direction: toInternal = true: USB -> Quest, sonst Quest -> USB. */
+              static void transfer(Game g, File usbRoot, boolean toInternal, Tracker t, List<String> warnings)
+                      throws IOException {
+                  File root = Environment.getExternalStorageDirectory();
+                  File vaultGame = new File(usbRoot, VAULT_DIR + "/" + g.pkg);
+                  List<File[]> jobs = new ArrayList<>();
+                  long total = 0;
+                  for (String rel : g.paths) {
+                      File inner = new File(root, rel);
+                      File outer = new File(vaultGame, rel);
+                      File src = toInternal ? outer : inner;
+                      File dst = toInternal ? inner : outer;
+                      if (src.exists()) {
+                          jobs.add(new File[]{src, dst});
+                          total += treeSize(src);
+                      }
+                  }
+                  t.total = total;
+                  t.done = 0;
+                  if (jobs.isEmpty()) return;
+                  File ref = toInternal ? root : usbRoot;
+                  long free = ref.getUsableSpace();
+                  if (total + 100L * 1024 * 1024 > free) {
+                      throw new IOException("Zu wenig Platz am Ziel: " + fmt(total) + " nötig, " + fmt(free) + " frei");
+                  }
+                  for (File[] j : jobs) {
+                      try {
+                          moveTree(j[0], j[1], t);
+                      } catch (Cancelled c) {
+                          throw c;
+                      } catch (IOException e) {
+                          warnings.add(j[0].getPath() + ": " + e.getMessage());
+                      }
+                  }
+              }
+
+              static void moveTree(File src, File dst, Tracker t) throws IOException {
+                  if (!src.exists()) return;
+                  if (src.isDirectory()) {
+                      if (!dst.exists() && !dst.mkdirs()) throw new IOException("Ordner nicht anlegbar: " + dst);
+                      File[] l = src.listFiles();
+                      if (l == null) throw new IOException("Ordner nicht lesbar: " + src);
+                      for (File c : l) moveTree(c, new File(dst, c.getName()), t);
+                      src.delete();
+                  } else {
+                      if (src.getName().endsWith(".vpart")) {
+                          src.delete();
+                          return;
+                      }
+                      moveFile(src, dst, t);
+                  }
+              }
+
+              private static void moveFile(File src, File dst, Tracker t) throws IOException {
+                  long len = src.length();
+                  long mod = src.lastModified();
+                  if (dst.isFile() && dst.length() == len && Math.abs(dst.lastModified() - mod) < 3000) {
+                      // Wurde bei einem früheren, unterbrochenen Lauf schon kopiert.
+                      t.add(len, src.getName());
+                      if (!src.delete()) throw new IOException("Quelle nicht löschbar: " + src);
+                      return;
+                  }
+                  File parent = dst.getParentFile();
+                  if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                      throw new IOException("Ordner nicht anlegbar: " + parent);
+                  }
+                  File part = new File(parent, dst.getName() + ".vpart");
+                  boolean copied = false;
+                  try (FileInputStream in = new FileInputStream(src); FileOutputStream out = new FileOutputStream(part)) {
+                      byte[] buf = new byte[4 * 1024 * 1024];
+                      int n;
+                      while ((n = in.read(buf)) > 0) {
+                          out.write(buf, 0, n);
+                          t.add(n, src.getName());
+                      }
+                      out.getFD().sync();
+                      copied = true;
+                  } finally {
+                      if (!copied) part.delete();
+                  }
+                  if (part.length() != len) {
+                      part.delete();
+                      throw new IOException("Größe stimmt nicht: " + dst.getName());
+                  }
+                  if (dst.exists() && !dst.delete()) throw new IOException("Ziel nicht überschreibbar: " + dst);
+                  if (!part.renameTo(dst)) throw new IOException("Umbenennen fehlgeschlagen: " + dst);
+                  dst.setLastModified(mod);
+                  if (!src.delete()) throw new IOException("Quelle nicht löschbar: " + src);
+              }
+          }
+          GVEOF
+          mkdir -p app/src/main/java/com/gamevault/quest
+          cat > app/src/main/java/com/gamevault/quest/MoverService.java <<'GVEOF'
+          package com.gamevault.quest;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.app.usage.UsageEvents;
+          import android.app.usage.UsageStatsManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MoverService extends Service {
+              static final String ACTION_PLAY = "play";
+              static final String ACTION_ARCHIVE = "archive";
+              static final String ACTION_RESTORE = "restore";
+              static final String EXTRA_PKG = "pkg";
+              private static final String CHANNEL = "gv";
+
+              static volatile boolean busy;
+              static volatile boolean cancel;
+              static volatile boolean archiveNow;
+              static volatile String phase = "IDLE";
+              static volatile String status = "Bereit.";
+              static volatile int percent;
+              static volatile String launchRequest;
+              static volatile Runnable listener;
+
+              static void ping() {
+                  Runnable r = listener;
+                  if (r != null) r.run();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent == null) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  NotificationChannel ch = new NotificationChannel(CHANNEL, "GameVault", NotificationManager.IMPORTANCE_LOW);
+                  ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(ch);
+                  startForeground(1, notif("Starte…", -1));
+                  if (busy) return START_NOT_STICKY;
+                  final String action = intent.getAction();
+                  final String pkg = intent.getStringExtra(EXTRA_PKG);
+                  busy = true;
+                  cancel = false;
+                  archiveNow = false;
+                  percent = 0;
+                  new Thread(() -> run(action, pkg), "gv-worker").start();
+                  return START_NOT_STICKY;
+              }
+
+              private Notification notif(String text, int pct) {
+                  Notification.Builder b = new Notification.Builder(this, CHANNEL)
+                          .setSmallIcon(android.R.drawable.stat_sys_download)
+                          .setContentTitle("GameVault")
+                          .setContentText(text)
+                          .setOngoing(true)
+                          .setContentIntent(PendingIntent.getActivity(this, 0,
+                                  new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE));
+                  if (pct >= 0) b.setProgress(100, pct, false);
+                  return b.build();
+              }
+
+              private void update(String text, int pct) {
+                  status = text;
+                  if (pct >= 0) percent = pct;
+                  ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(1, notif(text, pct));
+                  ping();
+              }
+
+              private void run(String action, String pkg) {
+                  PowerManager.WakeLock wl = ((PowerManager) getSystemService(POWER_SERVICE))
+                          .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "gv:move");
+                  wl.acquire(6L * 60 * 60 * 1000);
+                  try {
+                      Vault.Game g = Vault.find(this, pkg);
+                      if (g == null) throw new IOException("Spiel nicht konfiguriert");
+                      List<File> usbs = Vault.usbVolumes(this);
+                      if (usbs.isEmpty()) throw new IOException("Kein USB-Stick gefunden (eingesteckt und eingebunden?)");
+                      File usb = usbs.get(0);
+                      Vault.setPending(this, pkg, action);
+                      boolean play = ACTION_PLAY.equals(action);
+                      if (play || ACTION_RESTORE.equals(action)) {
+                          phase = "RESTORING";
+                          step(g, usb, true);
+                      }
+                      if (play) {
+                          phase = "WAITING";
+                          launchRequest = pkg;
+                          update("Starte Spiel…", -1);
+                          monitor(pkg);
+                      }
+                      if (play || ACTION_ARCHIVE.equals(action)) {
+                          phase = "ARCHIVING";
+                          step(g, usb, false);
+                      }
+                      Vault.clearPending(this);
+                      status = ACTION_RESTORE.equals(action)
+                              ? "Fertig. Die Daten liegen jetzt auf der Quest."
+                              : "Fertig. Die Daten liegen auf dem USB-Stick.";
+                  } catch (Vault.Cancelled e) {
+                      status = "Abgebrochen. Nichts ist verloren: Vorgang einfach erneut starten.";
+                  } catch (Exception e) {
+                      status = "Fehler: " + e.getMessage();
+                  } finally {
+                      wl.release();
+                      busy = false;
+                      phase = "IDLE";
+                      launchRequest = null;
+                      stopForeground(true);
+                      stopSelf();
+                      ping();
+                  }
+              }
+
+              private void step(Vault.Game g, File usb, boolean toInternal) throws IOException {
+                  final Vault.Tracker t = new Vault.Tracker();
+                  final String prefix = toInternal ? "USB → Quest: " : "Quest → USB: ";
+                  t.onUpdate = () -> {
+                      int p = t.total > 0 ? (int) (t.done * 100 / t.total) : 0;
+                      update(prefix + p + "% – " + t.current, p);
+                  };
+                  update(prefix + "0%", 0);
+                  List<String> warn = new ArrayList<>();
+                  Vault.transfer(g, usb, toInternal, t, warn);
+                  if (!warn.isEmpty()) throw new IOException(String.join("\n", warn));
+                  update(prefix + "100%", 100);
+              }
+
+              private void monitor(String pkg) throws IOException {
+                  int grace = Vault.sp(this).getInt("grace", 180);
+                  UsageStatsManager usm = (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
+                  long started = System.currentTimeMillis();
+                  long last = started - 3000;
+                  long bgSince = 0;
+                  boolean seen = false;
+                  boolean fg = false;
+                  while (!archiveNow) {
+                      if (cancel) throw new Vault.Cancelled();
+                      try {
+                          Thread.sleep(2000);
+                      } catch (InterruptedException e) {
+                          throw new IOException("Unterbrochen");
+                      }
+                      long now = System.currentTimeMillis();
+                      try {
+                          UsageEvents ev = usm.queryEvents(last, now);
+                          UsageEvents.Event e = new UsageEvents.Event();
+                          while (ev != null && ev.hasNextEvent()) {
+                              ev.getNextEvent(e);
+                              if (!pkg.equals(e.getPackageName())) continue;
+                              if (e.getEventType() == UsageEvents.Event.ACTIVITY_RESUMED) {
+                                  seen = true;
+                                  fg = true;
+                              } else if (e.getEventType() == UsageEvents.Event.ACTIVITY_PAUSED) {
+                                  fg = false;
+                                  bgSince = e.getTimeStamp();
+                              }
+                          }
+                      } catch (Exception ignored) {
+                      }
+                      last = now;
+                      if (seen && fg) {
+                          phase = "PLAYING";
+                          update("Spiel läuft. Nach dem Beenden werden die Daten zurückgeschoben.", -1);
+                      } else if (seen) {
+                          phase = "GRACE";
+                          if (grace > 0) {
+                              long left = grace - (now - bgSince) / 1000;
+                              if (left <= 0) break;
+                              update("Spiel beendet oder pausiert. Zurückschieben in " + left
+                                      + " s (oder oben 'Jetzt zurückschieben').", -1);
+                          } else {
+                              update("Spiel im Hintergrund. Auto-Rückschieben ist aus – bitte manuell auslösen.", -1);
+                          }
+                      } else {
+                          phase = "WAITING";
+                          update(now - started > 120000
+                                  ? "Kein Spielstart erkannt. Bei Bedarf manuell zurückschieben."
+                                  : "Warte auf Spielstart…", -1);
+                      }
+                  }
+              }
+          }
+          GVEOF
+          mkdir -p app/src/main/java/com/gamevault/quest
+          cat > app/src/main/java/com/gamevault/quest/MainActivity.java <<'GVEOF'
+          package com.gamevault.quest;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.AppOpsManager;
+          import android.content.Intent;
+          import android.content.pm.ApplicationInfo;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.os.Process;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.Collections;
+          import java.util.List;
+
+          public class MainActivity extends Activity {
+              private static final int[] GRACES = {0, 60, 180, 600};
+
+              private TextView statusView;
+              private TextView runView;
+              private ProgressBar bar;
+              private LinearLayout gamesBox;
+              private Button archiveNowBtn;
+              private Button cancelBtn;
+              private Button graceBtn;
+              private boolean resumed;
+              private boolean lastBusy;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  ScrollView sv = new ScrollView(this);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  int p = dp(24);
+                  root.setPadding(p, p, p, p);
+                  sv.addView(root);
+
+                  root.addView(text("GameVault", 30, true));
+                  root.addView(text("Spieldaten vom USB-Stick holen, Spiel starten, danach zurückschieben.", 16, false));
+                  statusView = text("", 16, false);
+                  root.addView(statusView);
+                  runView = text("", 18, true);
+                  root.addView(runView);
+                  bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  bar.setMax(100);
+                  root.addView(bar, lp());
+
+                  archiveNowBtn = button("Jetzt zurückschieben (Spiel beendet)", v -> MoverService.archiveNow = true);
+                  cancelBtn = button("Abbrechen", v -> MoverService.cancel = true);
+                  root.addView(archiveNowBtn, lp());
+                  root.addView(cancelBtn, lp());
+
+                  root.addView(button("Berechtigungen / adb-Befehle", v -> showAdbHelp()), lp());
+                  graceBtn = button("", v -> {
+                      int cur = Vault.sp(this).getInt("grace", 180);
+                      int idx = 0;
+                      for (int i = 0; i < GRACES.length; i++) if (GRACES[i] == cur) idx = i;
+                      Vault.sp(this).edit().putInt("grace", GRACES[(idx + 1) % GRACES.length]).apply();
+                      refresh();
+                  });
+                  root.addView(graceBtn, lp());
+                  root.addView(button("+ Spiel hinzufügen", v -> addGame()), lp());
+
+                  gamesBox = new LinearLayout(this);
+                  gamesBox.setOrientation(LinearLayout.VERTICAL);
+                  root.addView(gamesBox, lp());
+                  setContentView(sv);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  resumed = true;
+                  MoverService.listener = () -> runOnUiThread(this::refresh);
+                  buildGames();
+                  refresh();
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  resumed = false;
+                  MoverService.listener = null;
+              }
+
+              // ---------- Anzeige ----------
+
+              private void refresh() {
+                  boolean files = Environment.isExternalStorageManager();
+                  boolean usage = usageGranted();
+                  List<File> usb = Vault.usbVolumes(this);
+                  StringBuilder sb = new StringBuilder();
+                  sb.append(files ? "✔" : "✘").append(" Zugriff auf alle Dateien\n");
+                  sb.append(usage ? "✔" : "✘").append(" Nutzungszugriff (Spielende erkennen)\n");
+                  if (usb.isEmpty()) {
+                      sb.append("✘ Kein USB-Stick gefunden");
+                  } else {
+                      File u = usb.get(0);
+                      sb.append("✔ USB: ").append(u.getPath()).append("  frei ").append(Vault.fmt(u.getUsableSpace()));
+                  }
+                  sb.append("\nQuest frei: ").append(Vault.fmt(Environment.getExternalStorageDirectory().getUsableSpace()));
+                  statusView.setText(sb.toString());
+
+                  boolean busy = MoverService.busy;
+                  String phase = MoverService.phase;
+                  String pending = Vault.sp(this).getString("pending", null);
+                  String run = MoverService.status;
+                  if (!busy && pending != null) {
+                      run += "\nUnvollständiger Vorgang: " + pending.replace("|", " / ")
+                              + ". Bitte erneut 'Auf USB schieben' oder 'Von USB holen' ausführen.";
+                  }
+                  runView.setText(run);
+                  bar.setVisibility(busy && (phase.equals("RESTORING") || phase.equals("ARCHIVING")) ? View.VISIBLE : View.GONE);
+                  bar.setProgress(MoverService.percent);
+                  boolean waiting = busy && (phase.equals("WAITING") || phase.equals("PLAYING") || phase.equals("GRACE"));
+                  archiveNowBtn.setVisibility(waiting ? View.VISIBLE : View.GONE);
+                  cancelBtn.setVisibility(busy ? View.VISIBLE : View.GONE);
+                  int g = Vault.sp(this).getInt("grace", 180);
+                  graceBtn.setText("Auto-Rückschieben: " + (g == 0 ? "aus" : g + " s nach Spielende"));
+
+                  if (busy != lastBusy) {
+                      lastBusy = busy;
+                      buildGames();
+                  }
+                  String lr = MoverService.launchRequest;
+                  if (lr != null && resumed) {
+                      MoverService.launchRequest = null;
+                      launchGame(lr);
+                  }
+              }
+
+              private void buildGames() {
+                  gamesBox.removeAllViews();
+                  boolean busy = MoverService.busy;
+                  for (Vault.Game g : Vault.games(this)) {
+                      LinearLayout card = new LinearLayout(this);
+                      card.setOrientation(LinearLayout.VERTICAL);
+                      card.setPadding(0, dp(16), 0, dp(8));
+                      card.addView(text(g.label, 22, true));
+                      card.addView(text(g.pkg + "\n" + String.join("\n", g.paths), 13, false));
+
+                      LinearLayout r1 = row();
+                      r1.addView(smallBtn("▶ Spielen", busy, v -> startJob(MoverService.ACTION_PLAY, g.pkg)), w());
+                      r1.addView(smallBtn("↓ Von USB holen", busy, v -> startJob(MoverService.ACTION_RESTORE, g.pkg)), w());
+                      r1.addView(smallBtn("↑ Auf USB schieben", busy, v -> startJob(MoverService.ACTION_ARCHIVE, g.pkg)), w());
+                      card.addView(r1, lp());
+
+                      LinearLayout r2 = row();
+                      r2.addView(smallBtn("Ordner…", busy, v -> editPaths(g)), w());
+                      r2.addView(smallBtn("Zugriffstest", busy, v -> testAccess(g)), w());
+                      r2.addView(smallBtn("Entfernen", busy, v -> {
+                          Vault.remove(this, g.pkg);
+                          buildGames();
+                      }), w());
+                      card.addView(r2, lp());
+                      gamesBox.addView(card, lp());
+                  }
+              }
+
+              // ---------- Aktionen ----------
+
+              private void startJob(String action, String pkg) {
+                  if (MoverService.busy) return;
+                  if (!Environment.isExternalStorageManager()) {
+                      showAdbHelp();
+                      return;
+                  }
+                  if (MoverService.ACTION_PLAY.equals(action) && !usageGranted()) {
+                      toast("Ohne Nutzungszugriff gibt es kein Auto-Rückschieben. Nutze dann 'Jetzt zurückschieben'.");
+                  }
+                  Intent i = new Intent(this, MoverService.class).setAction(action).putExtra(MoverService.EXTRA_PKG, pkg);
+                  startForegroundService(i);
+              }
+
+              private Intent launchIntent(String pkg) {
+                  PackageManager pm = getPackageManager();
+                  Intent i = pm.getLaunchIntentForPackage(pkg);
+                  if (i == null) {
+                      Intent q = new Intent(Intent.ACTION_MAIN);
+                      q.addCategory("com.oculus.intent.category.VR");
+                      q.setPackage(pkg);
+                      ResolveInfo ri = pm.resolveActivity(q, 0);
+                      if (ri != null) {
+                          q.setClassName(pkg, ri.activityInfo.name);
+                          i = q;
+                      }
+                  }
+                  return i;
+              }
+
+              private void launchGame(String pkg) {
+                  Intent i = launchIntent(pkg);
+                  if (i == null) {
+                      toast("Kein Startintent für " + pkg);
+                      return;
+                  }
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  try {
+                      startActivity(i);
+                  } catch (Exception e) {
+                      toast("Start fehlgeschlagen: " + e.getMessage());
+                  }
+              }
+
+              private void addGame() {
+                  PackageManager pm = getPackageManager();
+                  final List<String[]> items = new ArrayList<>();
+                  List<String> known = new ArrayList<>();
+                  for (Vault.Game g : Vault.games(this)) known.add(g.pkg);
+                  for (ApplicationInfo ai : pm.getInstalledApplications(0)) {
+                      if ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0) continue;
+                      if (ai.packageName.equals(getPackageName()) || known.contains(ai.packageName)) continue;
+                      if (launchIntent(ai.packageName) == null) continue;
+                      items.add(new String[]{String.valueOf(pm.getApplicationLabel(ai)), ai.packageName});
+                  }
+                  Collections.sort(items, (a, b) -> a[0].compareToIgnoreCase(b[0]));
+                  String[] names = new String[items.size()];
+                  for (int i = 0; i < names.length; i++) names[i] = items.get(i)[0] + "\n" + items.get(i)[1];
+                  new AlertDialog.Builder(this)
+                          .setTitle("Spiel wählen")
+                          .setItems(names, (d, which) -> {
+                              Vault.Game g = new Vault.Game();
+                              g.label = items.get(which)[0];
+                              g.pkg = items.get(which)[1];
+                              g.paths.add("Android/obb/" + g.pkg);
+                              g.paths.add("Android/data/" + g.pkg);
+                              Vault.update(this, g);
+                              buildGames();
+                          })
+                          .setNegativeButton("Abbrechen", null)
+                          .show();
+              }
+
+              private void editPaths(Vault.Game g) {
+                  final List<String> cur = new ArrayList<>(g.paths);
+                  final boolean[] on = new boolean[cur.size()];
+                  Arrays.fill(on, true);
+                  new AlertDialog.Builder(this)
+                          .setTitle("Ordner von " + g.label + " (relativ zu /sdcard)")
+                          .setMultiChoiceItems(cur.toArray(new String[0]), on, (d, i, c) -> on[i] = c)
+                          .setPositiveButton("Speichern", (d, w) -> {
+                              g.paths.clear();
+                              for (int i = 0; i < on.length; i++) if (on[i]) g.paths.add(cur.get(i));
+                              Vault.update(this, g);
+                              buildGames();
+                          })
+                          .setNeutralButton("Neuer Ordner…", (d, w) -> addPath(g))
+                          .setNegativeButton("Abbrechen", null)
+                          .show();
+              }
+
+              private void addPath(Vault.Game g) {
+                  final EditText et = new EditText(this);
+                  et.setHint("z.B. Download/MeinSpiel");
+                  new AlertDialog.Builder(this)
+                          .setTitle("Zusätzlicher Ordner")
+                          .setMessage("Pfad relativ zu /sdcard, mindestens zwei Ebenen.")
+                          .setView(et)
+                          .setPositiveButton("Hinzufügen", (d, w) -> {
+                              String rel = cleanRel(et.getText().toString());
+                              if (rel == null) {
+                                  toast("Ungültiger Pfad");
+                                  return;
+                              }
+                              if (!g.paths.contains(rel)) g.paths.add(rel);
+                              Vault.update(this, g);
+                              buildGames();
+                          })
+                          .setNegativeButton("Abbrechen", null)
+                          .show();
+              }
+
+              private String cleanRel(String s) {
+                  s = s.trim().replace("\\", "/");
+                  String[] pre = {"/storage/emulated/0/", "/sdcard/", "storage/emulated/0/", "sdcard/"};
+                  for (String x : pre) {
+                      if (s.startsWith(x)) {
+                          s = s.substring(x.length());
+                          break;
+                      }
+                  }
+                  while (s.startsWith("/")) s = s.substring(1);
+                  while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+                  if (s.isEmpty() || s.contains("..") || !s.contains("/")) return null;
+                  if (s.startsWith(Vault.VAULT_DIR)) return null;
+                  return s;
+              }
+
+              private void testAccess(Vault.Game g) {
+                  new Thread(() -> {
+                      StringBuilder sb = new StringBuilder();
+                      File root = Environment.getExternalStorageDirectory();
+                      for (String rel : g.paths) sb.append(probe(new File(root, rel), rel)).append('\n');
+                      List<File> usb = Vault.usbVolumes(this);
+                      if (usb.isEmpty()) {
+                          sb.append("✘ USB: nicht gefunden");
+                      } else {
+                          String n = Vault.VAULT_DIR + "/" + g.pkg;
+                          sb.append(probe(new File(usb.get(0), n), "USB " + n));
+                      }
+                      final String msg = sb.toString();
+                      runOnUiThread(() -> new AlertDialog.Builder(this)
+                              .setTitle("Zugriffstest")
+                              .setMessage(msg)
+                              .setPositiveButton("OK", null)
+                              .show());
+                  }).start();
+              }
+
+              private String probe(File dir, String name) {
+                  try {
+                      boolean created = false;
+                      if (!dir.exists()) {
+                          if (!dir.mkdirs()) return "✘ " + name + ": Ordner nicht anlegbar (kein Zugriff)";
+                          created = true;
+                      }
+                      File t = new File(dir, ".gv_test");
+                      try (FileOutputStream o = new FileOutputStream(t)) {
+                          o.write(1);
+                      }
+                      t.delete();
+                      String[] l = dir.list();
+                      if (created) dir.delete();
+                      return "✔ " + name + ": schreibbar" + (l != null ? ", lesbar" : ", NICHT lesbar");
+                  } catch (Exception e) {
+                      return "✘ " + name + ": " + e.getMessage();
+                  }
+              }
+
+              private boolean usageGranted() {
+                  try {
+                      AppOpsManager ao = (AppOpsManager) getSystemService(APP_OPS_SERVICE);
+                      int m = ao.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), getPackageName());
+                      if (m == AppOpsManager.MODE_DEFAULT) {
+                          return checkCallingOrSelfPermission("android.permission.PACKAGE_USAGE_STATS")
+                                  == PackageManager.PERMISSION_GRANTED;
+                      }
+                      return m == AppOpsManager.MODE_ALLOWED;
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              private void showAdbHelp() {
+                  String p = getPackageName();
+                  String msg = "Einmalig per adb ausführen:\n\n"
+                          + "adb shell appops set " + p + " MANAGE_EXTERNAL_STORAGE allow\n\n"
+                          + "adb shell appops set " + p + " GET_USAGE_STATS allow\n\n"
+                          + "adb shell appops set " + p + " REQUEST_INSTALL_PACKAGES allow\n\n"
+                          + "Alternativ kannst du versuchen, die Einstellungen direkt zu öffnen.";
+                  new AlertDialog.Builder(this)
+                          .setTitle("Berechtigungen")
+                          .setMessage(msg)
+                          .setPositiveButton("Einstellungen öffnen", (d, w) -> {
+                              try {
+                                  if (!Environment.isExternalStorageManager()) {
+                                      startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                              Uri.parse("package:" + getPackageName())));
+                                  } else if (!usageGranted()) {
+                                      startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
+                                  } else {
+                                      toast("Alle Berechtigungen vorhanden.");
+                                  }
+                              } catch (Exception e) {
+                                  toast("Einstellungen nicht verfügbar – bitte die adb-Befehle nutzen.");
+                              }
+                          })
+                          .setNegativeButton("Schließen", null)
+                          .show();
+              }
+
+              // ---------- UI-Helfer ----------
+
+              private int dp(int v) {
+                  return (int) (v * getResources().getDisplayMetrics().density);
+              }
+
+              private LinearLayout.LayoutParams lp() {
+                  LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  l.topMargin = dp(8);
+                  return l;
+              }
+
+              private LinearLayout.LayoutParams w() {
+                  return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+              }
+
+              private LinearLayout row() {
+                  LinearLayout r = new LinearLayout(this);
+                  r.setOrientation(LinearLayout.HORIZONTAL);
+                  return r;
+              }
+
+              private TextView text(String s, int sp, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setPadding(0, dp(6), 0, dp(6));
+                  if (bold) t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
+                  return t;
+              }
+
+              private Button button(String s, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(s);
+                  b.setAllCaps(false);
+                  b.setTextSize(18);
+                  b.setOnClickListener(l);
+                  return b;
+              }
+
+              private Button smallBtn(String s, boolean disabled, View.OnClickListener l) {
+                  Button b = button(s, l);
+                  b.setTextSize(14);
+                  b.setEnabled(!disabled);
+                  return b;
+              }
+
+              private void toast(String s) {
+                  Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+              }
+          }
+          GVEOF
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: APK bauen
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: APK umbenennen
+        run: cp app/build/outputs/apk/debug/app-debug.apk GameVault.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GameVault-APK
+          path: GameVault.apk
+
+      - name: Release mit direktem APK-Download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: GameVault Build ${{ github.run_number }}
+          files: GameVault.apk
