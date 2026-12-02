@@ -110,6 +110,7 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
               <application
                   android:label="GameVault"
@@ -429,6 +430,18 @@ jobs:
               static void selfGrant(Context c) {
                   try {
                       sh(c, "appops set " + c.getPackageName() + " MANAGE_EXTERNAL_STORAGE allow");
+                  } catch (Exception ignored) {
+                  }
+                  try {
+                      sh(c, "pm grant " + c.getPackageName() + " android.permission.WRITE_SECURE_SETTINGS");
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              /** Schaltet drahtloses Debugging ein (klappt, sobald WRITE_SECURE_SETTINGS einmal vergeben wurde). */
+              static void enableWifiAdb(Context c) {
+                  try {
+                      android.provider.Settings.Global.putInt(c.getContentResolver(), "adb_wifi_enabled", 1);
                   } catch (Exception ignored) {
                   }
               }
@@ -807,6 +820,11 @@ jobs:
               private void ensureAdb() throws IOException {
                   if (Adb.up(this)) return;
                   update("Verbinde ADB…", -1);
+                  Adb.enableWifiAdb(this);
+                  try {
+                      Thread.sleep(2500);
+                  } catch (InterruptedException ignored) {
+                  }
                   int port = Vault.sp(this).getInt("adbport", 0);
                   try {
                       Adb.connect(this, port);
@@ -1023,6 +1041,8 @@ jobs:
                   root.addView(archiveNowBtn, lp());
                   root.addView(cancelBtn, lp());
 
+                  root.addView(button("Android-Einstellungen öffnen", v -> settingsMenu()), lp());
+
                   LinearLayout adbRow = row();
                   adbRow.addView(smallBtn("ADB koppeln", false, v -> pairDialog()), w());
                   adbRow.addView(smallBtn("ADB verbinden", false, v -> connectDialog()), w());
@@ -1162,7 +1182,7 @@ jobs:
                   box.addView(code);
                   new AlertDialog.Builder(this)
                           .setTitle("ADB koppeln")
-                          .setMessage("Das Fenster mit dem Kopplungscode muss dabei geöffnet bleiben.")
+                          .setMessage("Das Fenster mit dem Kopplungscode (Gerät mit Kopplungscode koppeln) muss dabei geöffnet bleiben.")
                           .setView(box)
                           .setPositiveButton("Koppeln", (d, which) -> {
                               final int p = num(port.getText().toString());
@@ -1244,29 +1264,73 @@ jobs:
               }
 
               private void showHelp() {
-                  String msg = "Einmalige Einrichtung (ohne PC):\n\n"
-                          + "1. Quest: Einstellungen → System → Entwickler → 'Drahtloses Debugging' einschalten "
-                          + "(WLAN muss verbunden sein).\n\n"
-                          + "2. 'Mit Kopplungscode koppeln' antippen. Es erscheinen ein Code und 'IP-Adresse & Port'.\n\n"
-                          + "3. In GameVault 'ADB koppeln' antippen und den Port (Zahl hinter dem Doppelpunkt) "
-                          + "sowie den Code eintragen. Das Fenster mit dem Code dabei offen lassen.\n\n"
-                          + "4. Falls es nicht von selbst verbindet: 'ADB verbinden' antippen und den Port der "
-                          + "Hauptseite von 'Drahtloses Debugging' eintragen.\n\n"
-                          + "Danach genügt künftig 'ADB verbinden'. Nach einem Neustart der Quest ggf. "
-                          + "'Drahtloses Debugging' wieder einschalten.";
+                  String msg = "Die normalen Quest-Einstellungen haben keine ADB-Option. Sie steckt in den "
+                          + "versteckten Android-Einstellungen.\n\n"
+                          + "1. Tippe auf 'Android-Einstellungen öffnen' und wähle Variante 1. Tippe in der App-Info "
+                          + "auf 'Öffnen'. Erscheint nichts, schau über die Meta-Taste in die geöffneten Fenster.\n\n"
+                          + "2. In den Android-Einstellungen: ganz unten 'Info zum Headset' (About headset), dort "
+                          + "7-mal auf 'Build-Nummer' tippen. Danach unter System → Entwickleroptionen "
+                          + "'Drahtloses Debugging' einschalten und 'Immer in diesem Netzwerk zulassen' wählen.\n\n"
+                          + "3. Auf 'Drahtloses Debugging' tippen, dann 'Gerät mit Kopplungscode koppeln'. Es erscheinen "
+                          + "Code und 'IP-Adresse & Port'. Dieses Fenster offen lassen und neben GameVault stellen.\n\n"
+                          + "4. In GameVault 'ADB koppeln': Port (Zahl hinter dem Doppelpunkt) und Code eintragen.\n\n"
+                          + "5. Falls es nicht von selbst verbindet: 'ADB verbinden' und den Port von der Hauptseite "
+                          + "'Drahtloses Debugging' eintragen.\n\n"
+                          + "Nach einem Neustart der Quest schaltet GameVault das Drahtlose Debugging selbst wieder ein. "
+                          + "Bestätige dann ggf. die Abfrage 'Immer zulassen'.";
                   new AlertDialog.Builder(this)
                           .setTitle("Anleitung")
                           .setMessage(msg)
-                          .setPositiveButton("Dateizugriff-Einstellung", (d, which) -> {
-                              try {
-                                  startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                          Uri.parse("package:" + getPackageName())));
-                              } catch (Exception e) {
-                                  toast("Nicht verfügbar. Nach der ADB-Kopplung setzt die App das Recht selbst.");
-                              }
-                          })
+                          .setPositiveButton("Android-Einstellungen öffnen", (d, which) -> settingsMenu())
                           .setNegativeButton("Schließen", null)
                           .show();
+              }
+
+              private void settingsMenu() {
+                  final String[] names = {
+                          "1. App-Info der Android-Einstellungen (empfohlen)",
+                          "2. Android-Einstellungen direkt starten",
+                          "3. Info zum Headset (Build-Nummer)",
+                          "4. Entwickleroptionen direkt",
+                          "5. Drahtloses Debugging direkt"
+                  };
+                  new AlertDialog.Builder(this)
+                          .setTitle("Android-Einstellungen öffnen")
+                          .setItems(names, (d, which) -> openSettingsVariant(which))
+                          .setNegativeButton("Schließen", null)
+                          .show();
+              }
+
+              private void openSettingsVariant(int which) {
+                  Intent i;
+                  switch (which) {
+                      case 0:
+                          i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:com.android.settings"));
+                          break;
+                      case 1:
+                          i = getPackageManager().getLaunchIntentForPackage("com.android.settings");
+                          if (i == null) i = new Intent().setClassName("com.android.settings", "com.android.settings.Settings");
+                          break;
+                      case 2:
+                          i = new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS).setPackage("com.android.settings");
+                          break;
+                      case 3:
+                          i = new Intent().setClassName("com.android.settings",
+                                  "com.android.settings.Settings$DevelopmentSettingsDashboardActivity");
+                          break;
+                      default:
+                          i = new Intent("android.settings.WIRELESS_DEBUGGING_SETTINGS").setPackage("com.android.settings");
+                          break;
+                  }
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  try {
+                      startActivity(i);
+                      toast("Variante " + (which + 1) + " gestartet. Falls nichts zu sehen ist: Meta-Taste drücken und "
+                              + "die geöffneten Fenster prüfen.");
+                  } catch (Exception e) {
+                      toast("Variante " + (which + 1) + " geht nicht (" + e.getClass().getSimpleName() + "). "
+                              + "Bitte eine andere Variante probieren.");
+                  }
               }
 
               // ---------- Aktionen ----------
