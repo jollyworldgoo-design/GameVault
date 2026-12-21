@@ -72,8 +72,8 @@ jobs:
                   applicationId "com.gamevault.quest"
                   minSdk 30
                   targetSdk 32
-                  versionCode 2
-                  versionName "2.0"
+                  versionCode 3
+                  versionName "2.1"
               }
 
               compileOptions {
@@ -229,6 +229,112 @@ jobs:
           }
           GVEOF
           mkdir -p app/src/main/java/com/gamevault/quest
+          cat > app/src/main/java/com/gamevault/quest/Lg.java <<'GVEOF'
+          package com.gamevault.quest;
+
+          import android.content.Context;
+          import android.os.Environment;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.PrintWriter;
+          import java.io.StringWriter;
+          import java.nio.charset.StandardCharsets;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+
+          /** Einfaches Protokoll: wird in der App angezeigt und nach Download/GameVault-Log.txt kopiert. */
+          final class Lg {
+              private static final long MAX = 400000;
+              private static File file;
+
+              private Lg() {
+              }
+
+              static synchronized void init(Context c) {
+                  if (file == null) file = new File(c.getApplicationContext().getFilesDir(), "gamevault.log");
+              }
+
+              static void i(String msg) {
+                  write("I", msg);
+              }
+
+              static void e(String msg, Throwable t) {
+                  write("E", t == null ? msg : msg + "\n" + trace(t));
+              }
+
+              private static String trace(Throwable t) {
+                  StringWriter sw = new StringWriter();
+                  t.printStackTrace(new PrintWriter(sw));
+                  String s = sw.toString();
+                  return s.length() > 2500 ? s.substring(0, 2500) + "\n..." : s;
+              }
+
+              private static synchronized void write(String level, String msg) {
+                  if (file == null) return;
+                  try {
+                      if (file.length() > MAX) {
+                          File old = new File(file.getPath() + ".old");
+                          old.delete();
+                          file.renameTo(old);
+                      }
+                      String ts = new SimpleDateFormat("dd.MM. HH:mm:ss", Locale.US).format(new Date());
+                      String line = ts + " " + level + " " + msg + "\n";
+                      try (FileOutputStream o = new FileOutputStream(file, true)) {
+                          o.write(line.getBytes(StandardCharsets.UTF_8));
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              /** Letzte Zeichen des Logs. */
+              static synchronized String read(int maxChars) {
+                  if (file == null || !file.exists()) return "";
+                  try (FileInputStream in = new FileInputStream(file)) {
+                      long len = file.length();
+                      long skip = Math.max(0, len - maxChars * 3L);
+                      in.skip(skip);
+                      byte[] b = new byte[(int) (len - skip)];
+                      int n = 0;
+                      while (n < b.length) {
+                          int r = in.read(b, n, b.length - n);
+                          if (r < 0) break;
+                          n += r;
+                      }
+                      String s = new String(b, 0, n, StandardCharsets.UTF_8);
+                      return s.length() > maxChars ? s.substring(s.length() - maxChars) : s;
+                  } catch (Exception e) {
+                      return "(Log nicht lesbar: " + e.getMessage() + ")";
+                  }
+              }
+
+              static synchronized void clear() {
+                  if (file != null) {
+                      file.delete();
+                      new File(file.getPath() + ".old").delete();
+                  }
+              }
+
+              /** Kopiert das Log nach /sdcard/Download/GameVault-Log.txt (sofern erlaubt). */
+              static synchronized String export() {
+                  try {
+                      File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                      dir.mkdirs();
+                      File out = new File(dir, "GameVault-Log.txt");
+                      String text = read(300000);
+                      try (FileOutputStream o = new FileOutputStream(out)) {
+                          o.write(text.getBytes(StandardCharsets.UTF_8));
+                      }
+                      return out.getPath();
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+          }
+          GVEOF
+          mkdir -p app/src/main/java/com/gamevault/quest
           cat > app/src/main/java/com/gamevault/quest/Adb.java <<'GVEOF'
           package com.gamevault.quest;
 
@@ -251,13 +357,16 @@ jobs:
           import java.security.cert.Certificate;
           import java.security.cert.CertificateFactory;
           import java.security.spec.PKCS8EncodedKeySpec;
+          import java.util.ArrayList;
+          import java.util.List;
 
           import io.github.muntashirakon.adb.AbsAdbConnectionManager;
           import io.github.muntashirakon.adb.AdbStream;
 
-          /** Kleiner ADB-Client: verbindet sich per drahtlosem Debugging mit der eigenen Quest. */
+          /** Kleiner ADB-Client: verbindet sich mit dem ADB-Dienst der eigenen Quest (127.0.0.1). */
           final class Adb {
               static volatile boolean connected;
+              static volatile String lastError = "";
               private static Mgr instance;
 
               static class Res {
@@ -284,6 +393,7 @@ jobs:
                           }
                       }
                       if (key == null || cert == null) {
+                          Lg.i("ADB: erzeuge neuen Schlüssel");
                           KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
                           kpg.initialize(2048, new SecureRandom());
                           KeyPair kp = kpg.generateKeyPair();
@@ -337,37 +447,102 @@ jobs:
                   return "'" + s.replace("'", "'\\''") + "'";
               }
 
+              private static String cut(String s, int max) {
+                  return s.length() > max ? s.substring(0, max) + "…" : s;
+              }
+
               // ---------- Verbindung ----------
 
-              static void pair(Context c, int port, String code) throws Exception {
-                  get(c).pair("127.0.0.1", port, code);
-              }
-
-              /** port > 0: feste Portnummer, sonst automatische Suche. */
-              static void connect(Context c, int port) throws Exception {
-                  Mgr m = get(c);
-                  if (port > 0) {
-                      m.connect("127.0.0.1", port);
-                  } else {
-                      m.autoConnect(c.getApplicationContext(), 10000);
-                  }
-              }
-
+              /** Prüft mit einem kurzen Befehl, ob die Shell antwortet. */
               static boolean up(Context c) {
                   try {
-                      raw(c, "echo ok");
+                      raw(c, "echo ok", true);
                       connected = true;
+                      lastError = "";
                   } catch (Exception e) {
                       connected = false;
+                      lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
                   }
                   return connected;
               }
 
+              /** Schaltet drahtloses Debugging ein (klappt, sobald WRITE_SECURE_SETTINGS einmal vergeben wurde). */
+              static boolean enableWifiAdb(Context c) {
+                  try {
+                      boolean ok = android.provider.Settings.Global.putInt(c.getContentResolver(), "adb_wifi_enabled", 1);
+                      Lg.i("ADB: adb_wifi_enabled=1 gesetzt -> " + ok);
+                      return ok;
+                  } catch (Exception e) {
+                      Lg.i("ADB: adb_wifi_enabled nicht setzbar (" + e.getClass().getSimpleName() + "): "
+                              + e.getMessage());
+                      return false;
+                  }
+              }
+
+              /**
+               * Verbindet ohne Kopplungscode: erst der bevorzugte Port, dann 5555, dann die automatische Suche
+               * (mDNS). Der Schlüssel der App muss einmal per Abfrage 'USB-Debugging zulassen?' erlaubt sein.
+               */
+              static boolean connectSmart(Context c, int preferredPort) {
+                  Lg.i("ADB: Verbindungsversuch (bevorzugter Port " + preferredPort + ")");
+                  if (up(c)) {
+                      Lg.i("ADB: war bereits verbunden");
+                      return true;
+                  }
+                  enableWifiAdb(c);
+                  List<Integer> ports = new ArrayList<>();
+                  if (preferredPort > 0) ports.add(preferredPort);
+                  if (!ports.contains(5555)) ports.add(5555);
+                  for (int p : ports) {
+                      try {
+                          Lg.i("ADB: connect 127.0.0.1:" + p);
+                          get(c).connect("127.0.0.1", p);
+                      } catch (Exception e) {
+                          Lg.e("ADB: connect Port " + p + " fehlgeschlagen", e);
+                      }
+                      if (up(c)) {
+                          Lg.i("ADB: verbunden über Port " + p);
+                          Vault.sp(c).edit().putInt("adbport", p).apply();
+                          afterConnect(c);
+                          return true;
+                      }
+                      Lg.i("ADB: Port " + p + " ohne Antwort (" + lastError + ")");
+                  }
+                  try {
+                      Lg.i("ADB: automatische Suche (mDNS)");
+                      get(c).autoConnect(c.getApplicationContext(), 10000);
+                  } catch (Exception e) {
+                      Lg.e("ADB: automatische Suche fehlgeschlagen", e);
+                  }
+                  if (up(c)) {
+                      Lg.i("ADB: verbunden über automatische Suche");
+                      afterConnect(c);
+                      return true;
+                  }
+                  Lg.i("ADB: keine Verbindung möglich (" + lastError + ")");
+                  return false;
+              }
+
+              static void afterConnect(Context c) {
+                  try {
+                      sh(c, "appops set " + c.getPackageName() + " MANAGE_EXTERNAL_STORAGE allow");
+                  } catch (Exception e) {
+                      Lg.i("ADB: appops fehlgeschlagen: " + e.getMessage());
+                  }
+                  try {
+                      sh(c, "pm grant " + c.getPackageName() + " android.permission.WRITE_SECURE_SETTINGS");
+                  } catch (Exception e) {
+                      Lg.i("ADB: pm grant WRITE_SECURE_SETTINGS fehlgeschlagen: " + e.getMessage());
+                  }
+              }
+
               // ---------- Shell ----------
 
-              static Res raw(Context c, String cmd) throws Exception {
+              static Res raw(Context c, String cmd, boolean quiet) throws Exception {
                   Mgr m = get(c);
+                  if (!quiet) Lg.i("SHELL> " + cut(cmd, 400));
                   AdbStream s = m.openStream("shell:(" + cmd + ") 2>&1; echo __GVRC=$?");
+                  if (s == null) throw new IOException("ADB-Stream konnte nicht geöffnet werden");
                   StringBuilder sb = new StringBuilder();
                   try {
                       InputStream in = s.openInputStream();
@@ -385,7 +560,7 @@ jobs:
                   }
                   String out = sb.toString();
                   int i = out.lastIndexOf("__GVRC=");
-                  if (i < 0) throw new IOException("Keine Antwort von adb (Verbindung getrennt?)");
+                  if (i < 0) throw new IOException("Keine Antwort von adb (Verbindung getrennt?) Roh: " + cut(out, 200));
                   Res r = new Res();
                   try {
                       r.rc = Integer.parseInt(out.substring(i + 7).trim());
@@ -393,11 +568,12 @@ jobs:
                       r.rc = -1;
                   }
                   r.out = out.substring(0, i).trim();
+                  if (!quiet) Lg.i("SHELL< rc=" + r.rc + (r.out.isEmpty() ? "" : " | " + cut(r.out.replace('\n', '|'), 600)));
                   return r;
               }
 
               static String sh(Context c, String cmd) throws Exception {
-                  Res r = raw(c, cmd);
+                  Res r = raw(c, cmd, false);
                   if (r.rc != 0) {
                       throw new IOException(r.out.isEmpty() ? "Befehl fehlgeschlagen (rc=" + r.rc + ")" : r.out);
                   }
@@ -416,33 +592,15 @@ jobs:
               }
 
               static boolean pidAlive(Context c, String pkg) throws Exception {
-                  Res r = raw(c, "pidof " + q(pkg));
+                  Res r = raw(c, "pidof " + q(pkg), true);
                   return r.rc == 0 && r.out.matches("(?s).*\\d+.*");
               }
 
               static void forceStop(Context c, String pkg) {
                   try {
                       sh(c, "am force-stop " + q(pkg));
-                  } catch (Exception ignored) {
-                  }
-              }
-
-              static void selfGrant(Context c) {
-                  try {
-                      sh(c, "appops set " + c.getPackageName() + " MANAGE_EXTERNAL_STORAGE allow");
-                  } catch (Exception ignored) {
-                  }
-                  try {
-                      sh(c, "pm grant " + c.getPackageName() + " android.permission.WRITE_SECURE_SETTINGS");
-                  } catch (Exception ignored) {
-                  }
-              }
-
-              /** Schaltet drahtloses Debugging ein (klappt, sobald WRITE_SECURE_SETTINGS einmal vergeben wurde). */
-              static void enableWifiAdb(Context c) {
-                  try {
-                      android.provider.Settings.Global.putInt(c.getContentResolver(), "adb_wifi_enabled", 1);
-                  } catch (Exception ignored) {
+                  } catch (Exception e) {
+                      Lg.e("force-stop fehlgeschlagen", e);
                   }
               }
           }
@@ -662,9 +820,16 @@ jobs:
                   }
                   t.total = total;
                   t.done = 0;
+                  Lg.i("TRANSFER " + (toStage ? "USB -> Zwischenordner" : "Zwischenordner -> USB") + " | " + g.pkg
+                          + " | Quellen: " + jobs.size() + " von " + g.paths.size() + " | " + fmt(total));
+                  for (String rel : g.paths) {
+                      File chk = toStage ? new File(vaultGame, rel) : new File(stageGame, rel);
+                      if (!chk.exists()) Lg.i("TRANSFER übersprungen (Quelle fehlt): " + chk.getPath());
+                  }
                   if (jobs.isEmpty()) return;
                   File ref = toStage ? root : usbRoot;
                   long free = ref.getUsableSpace();
+                  Lg.i("TRANSFER freier Platz am Ziel: " + fmt(free));
                   if (total + 100L * 1024 * 1024 > free) {
                       throw new IOException("Zu wenig Platz am Ziel: " + fmt(total) + " nötig, " + fmt(free) + " frei");
                   }
@@ -674,9 +839,11 @@ jobs:
                       } catch (Cancelled c) {
                           throw c;
                       } catch (IOException e) {
+                          Lg.e("TRANSFER Fehler bei " + j[0].getPath(), e);
                           warnings.add(j[0].getPath() + ": " + e.getMessage());
                       }
                   }
+                  Lg.i("TRANSFER fertig (" + warnings.size() + " Warnungen)");
               }
 
               static void moveTree(File src, File dst, Tracker t) throws IOException {
@@ -711,6 +878,9 @@ jobs:
                   }
                   File part = new File(parent, dst.getName() + ".vpart");
                   boolean copied = false;
+                  long t0 = System.currentTimeMillis();
+                  boolean big = len > 50L * 1024 * 1024;
+                  if (big) Lg.i("KOPIERE " + src.getPath() + " -> " + dst.getPath() + " (" + fmt(len) + ")");
                   try (FileInputStream in = new FileInputStream(src); FileOutputStream out = new FileOutputStream(part)) {
                       byte[] buf = new byte[4 * 1024 * 1024];
                       int n;
@@ -731,6 +901,127 @@ jobs:
                   if (!part.renameTo(dst)) throw new IOException("Umbenennen fehlgeschlagen: " + dst);
                   dst.setLastModified(mod);
                   if (!src.delete()) throw new IOException("Quelle nicht löschbar: " + src);
+                  if (big) Lg.i("KOPIERT in " + (System.currentTimeMillis() - t0) / 1000 + " s, Quelle gelöscht");
+              }
+          }
+          GVEOF
+          mkdir -p app/src/main/java/com/gamevault/quest
+          cat > app/src/main/java/com/gamevault/quest/SelfTest.java <<'GVEOF'
+          package com.gamevault.quest;
+
+          import android.content.Context;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.nio.charset.StandardCharsets;
+          import java.util.List;
+
+          /**
+           * Prüft den ganzen Weg ohne ein Spiel anzufassen: Es wird ein Testordner im OBB-Ordner der
+           * GameVault-App angelegt, per Shell in den Zwischenordner verschoben, von der App gelesen und
+           * beschrieben, auf den USB-Stick geschrieben und per Shell wieder zurückgeschoben.
+           */
+          final class SelfTest {
+              private SelfTest() {
+              }
+
+              interface Step {
+                  void run() throws Exception;
+              }
+
+              private static boolean step(StringBuilder sb, String name, Step s) {
+                  try {
+                      s.run();
+                      sb.append("✔ ").append(name).append('\n');
+                      Lg.i("SELBSTTEST ok: " + name);
+                      return true;
+                  } catch (Exception e) {
+                      sb.append("✘ ").append(name).append("\n    ").append(e.getClass().getSimpleName())
+                              .append(": ").append(e.getMessage()).append('\n');
+                      Lg.e("SELBSTTEST FEHLER: " + name, e);
+                      return false;
+                  }
+              }
+
+              private static String readText(File f) throws IOException {
+                  try (FileInputStream in = new FileInputStream(f)) {
+                      byte[] b = new byte[(int) Math.min(f.length(), 4096)];
+                      int n = in.read(b);
+                      return n <= 0 ? "" : new String(b, 0, n, StandardCharsets.UTF_8).trim();
+                  }
+              }
+
+              private static void writeText(File f, String s) throws IOException {
+                  try (FileOutputStream o = new FileOutputStream(f)) {
+                      o.write(s.getBytes(StandardCharsets.UTF_8));
+                  }
+              }
+
+              static String run(Context c) {
+                  StringBuilder sb = new StringBuilder();
+                  Lg.i("SELBSTTEST gestartet");
+                  final String pkg = c.getPackageName();
+                  final String rel = "Android/obb/" + pkg + "/gvtest";
+                  final String orig = Vault.origPath(rel);
+                  final String stagePath = Vault.stagePath("_selftest", rel);
+                  final File stageDir = new File(Vault.stageGameDir("_selftest"), rel);
+                  final List<File> usbs = Vault.usbVolumes(c);
+
+                  boolean ok = step(sb, "1. ADB-Shell antwortet", () -> {
+                      String id = Adb.sh(c, "id; getprop ro.product.model; getprop ro.build.version.release");
+                      Lg.i("SELBSTTEST id/Modell: " + id.replace('\n', ' '));
+                      if (id.isEmpty()) throw new IOException("leere Antwort");
+                  });
+                  if (ok) ok = step(sb, "2. Shell legt Testdatei im OBB-Ordner an", () ->
+                          Adb.sh(c, "mkdir -p " + Adb.q(orig) + " && echo hello > " + Adb.q(orig + "/a.txt")
+                                  + " && ls -la " + Adb.q(orig)));
+                  if (ok) ok = step(sb, "3. Shell verschiebt den OBB-Ordner in den Zwischenordner", () ->
+                          Adb.mvdir(c, orig, stagePath));
+                  if (ok) ok = step(sb, "4. App liest die verschobene Datei", () -> {
+                      File a = new File(stageDir, "a.txt");
+                      if (!a.exists()) throw new IOException("Datei nicht sichtbar: " + a.getPath());
+                      String t = readText(a);
+                      if (!"hello".equals(t)) throw new IOException("falscher Inhalt: " + t);
+                  });
+                  if (ok) ok = step(sb, "5. App schreibt in den Zwischenordner", () ->
+                          writeText(new File(stageDir, "b.txt"), "world"));
+                  if (ok) ok = step(sb, "6. App schreibt auf den USB-Stick", () -> {
+                      if (usbs.isEmpty()) throw new IOException("kein USB-Stick gefunden");
+                      File d = new File(usbs.get(0), Vault.VAULT_DIR + "/_selftest");
+                      if (!d.exists() && !d.mkdirs()) throw new IOException("Ordner nicht anlegbar: " + d);
+                      File f = new File(d, "t.txt");
+                      writeText(f, "usb");
+                      if (!"usb".equals(readText(f))) throw new IOException("USB-Datei nicht lesbar");
+                      f.delete();
+                      d.delete();
+                  });
+                  if (ok) ok = step(sb, "7. Shell schiebt den Ordner zurück in den OBB-Ordner", () ->
+                          Adb.mvdir(c, stagePath, orig));
+                  if (ok) ok = step(sb, "8. Inhalt im OBB-Ordner stimmt", () -> {
+                      String out = Adb.sh(c, "cat " + Adb.q(orig + "/a.txt") + " " + Adb.q(orig + "/b.txt"));
+                      if (!out.contains("hello") || !out.contains("world")) throw new IOException("Inhalt falsch: " + out);
+                  });
+
+                  // Aufräumen (immer)
+                  step(sb, "9. Aufräumen", () -> {
+                      try {
+                          Adb.sh(c, "rm -rf " + Adb.q(orig) + " " + Adb.q(Vault.origPath("Android/obb/" + pkg))
+                                  + " " + Adb.q("/sdcard/" + Vault.STAGE_DIR + "/_selftest"));
+                      } catch (Exception e) {
+                          Lg.i("SELBSTTEST Aufräumen teilweise: " + e.getMessage());
+                      }
+                      Vault.pruneEmpty(Vault.stageGameDir("_selftest"));
+                  });
+
+                  sb.append('\n');
+                  sb.append(ok
+                          ? "Ergebnis: ALLES OK. GameVault kann OBB-Ordner per Shell verschieben."
+                          : "Ergebnis: FEHLER. Der markierte Schritt ist die Stelle, an der es hakt.");
+                  Lg.i("SELBSTTEST Ergebnis: " + (ok ? "OK" : "FEHLER"));
+                  Lg.export();
+                  return sb.toString();
               }
           }
           GVEOF
@@ -779,6 +1070,12 @@ jobs:
               }
 
               @Override
+              public void onCreate() {
+                  super.onCreate();
+                  Lg.init(this);
+              }
+
+              @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
                   if (intent == null) {
                       stopSelf();
@@ -820,25 +1117,10 @@ jobs:
               private void ensureAdb() throws IOException {
                   if (Adb.up(this)) return;
                   update("Verbinde ADB…", -1);
-                  Adb.enableWifiAdb(this);
-                  try {
-                      Thread.sleep(2500);
-                  } catch (InterruptedException ignored) {
-                  }
                   int port = Vault.sp(this).getInt("adbport", 0);
-                  try {
-                      Adb.connect(this, port);
-                  } catch (Exception ignored) {
-                  }
-                  if (!Adb.up(this) && port > 0) {
-                      try {
-                          Adb.connect(this, 0);
-                      } catch (Exception ignored) {
-                      }
-                  }
-                  if (!Adb.up(this)) {
-                      throw new IOException("ADB ist nicht verbunden. Bitte in der App 'ADB verbinden' ausführen "
-                              + "(Drahtloses Debugging muss an sein).");
+                  if (!Adb.connectSmart(this, port)) {
+                      throw new IOException("ADB ist nicht verbunden (" + Adb.lastError + "). Starte Wireless-ADB im "
+                              + "Developer Hub oder in QGO und tippe in der App auf 'ADB verbinden'.");
                   }
               }
 
@@ -846,19 +1128,25 @@ jobs:
                   PowerManager.WakeLock wl = ((PowerManager) getSystemService(POWER_SERVICE))
                           .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "gv:move");
                   wl.acquire(6L * 60 * 60 * 1000);
+                  long jobStart = System.currentTimeMillis();
+                  Lg.i("=== AUFTRAG " + action + " | " + pkg + " ===");
                   try {
                       Vault.Game g = Vault.find(this, pkg);
                       if (g == null) throw new IOException("Spiel nicht konfiguriert");
+                      Lg.i("Ordner: " + g.paths);
                       List<File> usbs = Vault.usbVolumes(this);
                       if (usbs.isEmpty()) throw new IOException("Kein USB-Stick gefunden (eingesteckt und eingebunden?)");
                       File usb = usbs.get(0);
+                      Lg.i("USB: " + usb.getPath());
                       ensureAdb();
                       Vault.setPending(this, pkg, action);
                       boolean play = ACTION_PLAY.equals(action);
 
                       if (play || ACTION_RESTORE.equals(action)) {
                           phase = "RESTORING";
+                          Lg.i("Phase: USB -> Zwischenordner");
                           step(g, usb, true);
+                          Lg.i("Phase: Zwischenordner -> Spielordner (Shell)");
                           update("Gebe die Daten für das Spiel frei…", -1);
                           for (String rel : g.paths) {
                               Adb.mvdir(this, Vault.stagePath(pkg, rel), Vault.origPath(rel));
@@ -873,22 +1161,28 @@ jobs:
                       }
                       if (play || ACTION_ARCHIVE.equals(action)) {
                           phase = "ARCHIVING";
+                          Lg.i("Phase: Spielordner -> Zwischenordner (Shell)");
                           update("Sichere die Daten…", -1);
                           for (String rel : g.paths) {
                               Adb.mvdir(this, Vault.origPath(rel), Vault.stagePath(pkg, rel));
                           }
+                          Lg.i("Phase: Zwischenordner -> USB");
                           step(g, usb, false);
                           Vault.pruneEmpty(Vault.stageGameDir(pkg));
                       }
                       Vault.clearPending(this);
+                      Lg.i("=== AUFTRAG fertig in " + (System.currentTimeMillis() - jobStart) / 1000 + " s ===");
                       status = ACTION_RESTORE.equals(action)
                               ? "Fertig. Die Daten liegen jetzt auf der Quest."
                               : "Fertig. Die Daten liegen auf dem USB-Stick.";
                   } catch (Vault.Cancelled e) {
+                      Lg.i("=== AUFTRAG abgebrochen ===");
                       status = "Abgebrochen. Nichts ist verloren: Vorgang einfach erneut starten.";
                   } catch (Exception e) {
-                      status = "Fehler: " + e.getMessage();
+                      Lg.e("=== AUFTRAG FEHLER ===", e);
+                      status = "Fehler: " + e.getMessage() + "\n(Details unter 'Log anzeigen')";
                   } finally {
+                      Lg.export();
                       wl.release();
                       busy = false;
                       phase = "IDLE";
@@ -909,7 +1203,10 @@ jobs:
                   update(prefix + "0%", 0);
                   List<String> warn = new ArrayList<>();
                   Vault.transfer(g, usb, toStage, t, warn);
-                  if (!warn.isEmpty()) throw new IOException(String.join("\n", warn));
+                  if (!warn.isEmpty()) {
+                      Lg.i("Warnungen: " + warn);
+                      throw new IOException(String.join("\n", warn));
+                  }
                   update(prefix + "100%", 100);
               }
 
@@ -919,10 +1216,12 @@ jobs:
                   long started = System.currentTimeMillis();
                   long goneSince = 0;
                   boolean seen = false;
+                  boolean lastAlive = false;
                   int fails = 0;
                   while (true) {
                       if (cancel) throw new Vault.Cancelled();
                       if (archiveNow) {
+                          Lg.i("Manuell: Spiel beenden und zurückschieben");
                           update("Beende das Spiel…", -1);
                           Adb.forceStop(this, pkg);
                           try {
@@ -946,6 +1245,10 @@ jobs:
                           fails++;
                           if (fails >= 5) throw new IOException("ADB-Verbindung verloren: " + e.getMessage());
                           continue;
+                      }
+                      if (alive != lastAlive) {
+                          Lg.i("Spielprozess " + pkg + (alive ? " läuft" : " ist beendet"));
+                          lastAlive = alive;
                       }
                       if (alive) {
                           seen = true;
@@ -978,14 +1281,15 @@ jobs:
 
           import android.app.Activity;
           import android.app.AlertDialog;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
           import android.content.Intent;
           import android.content.pm.ApplicationInfo;
           import android.content.pm.PackageManager;
           import android.content.pm.ResolveInfo;
-          import android.net.Uri;
+          import android.os.Build;
           import android.os.Bundle;
           import android.os.Environment;
-          import android.provider.Settings;
           import android.text.InputType;
           import android.view.View;
           import android.view.ViewGroup;
@@ -1019,6 +1323,10 @@ jobs:
               @Override
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
+                  Lg.init(this);
+                  Lg.i("=== GameVault 2.1 gestartet | Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT
+                          + ") | " + Build.MODEL + " | Dateizugriff=" + Environment.isExternalStorageManager() + " ===");
+
                   ScrollView sv = new ScrollView(this);
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
@@ -1041,13 +1349,15 @@ jobs:
                   root.addView(archiveNowBtn, lp());
                   root.addView(cancelBtn, lp());
 
-                  root.addView(button("Android-Einstellungen öffnen", v -> settingsMenu()), lp());
+                  LinearLayout rowA = row();
+                  rowA.addView(smallBtn("ADB verbinden", false, v -> connectDialog()), w());
+                  rowA.addView(smallBtn("Selbsttest", false, v -> runSelfTest()), w());
+                  root.addView(rowA, lp());
 
-                  LinearLayout adbRow = row();
-                  adbRow.addView(smallBtn("ADB koppeln", false, v -> pairDialog()), w());
-                  adbRow.addView(smallBtn("ADB verbinden", false, v -> connectDialog()), w());
-                  adbRow.addView(smallBtn("Anleitung", false, v -> showHelp()), w());
-                  root.addView(adbRow, lp());
+                  LinearLayout rowB = row();
+                  rowB.addView(smallBtn("Log anzeigen", false, v -> showLog()), w());
+                  rowB.addView(smallBtn("Hilfe", false, v -> showHelp()), w());
+                  root.addView(rowB, lp());
 
                   graceBtn = button("", v -> {
                       int cur = Vault.sp(this).getInt("grace2", 20);
@@ -1092,7 +1402,9 @@ jobs:
                   List<File> usb = Vault.usbVolumes(this);
                   StringBuilder sb = new StringBuilder();
                   sb.append(files ? "✔" : "✘").append(" Zugriff auf alle Dateien\n");
-                  sb.append(Adb.connected ? "✔" : "✘").append(" ADB verbunden (für geschützte Ordner)\n");
+                  sb.append(Adb.connected ? "✔" : "✘").append(" ADB verbunden");
+                  if (!Adb.connected && !Adb.lastError.isEmpty()) sb.append(" (").append(Adb.lastError).append(")");
+                  sb.append('\n');
                   if (usb.isEmpty()) {
                       sb.append("✘ Kein USB-Stick gefunden");
                   } else {
@@ -1158,7 +1470,7 @@ jobs:
                   }
               }
 
-              // ---------- ADB ----------
+              // ---------- ADB, Selbsttest, Log ----------
 
               private int num(String s) {
                   try {
@@ -1168,91 +1480,28 @@ jobs:
                   }
               }
 
-              private void pairDialog() {
-                  LinearLayout box = new LinearLayout(this);
-                  box.setOrientation(LinearLayout.VERTICAL);
-                  box.setPadding(dp(24), dp(8), dp(24), 0);
-                  final EditText port = new EditText(this);
-                  port.setHint("Koppel-Port (Zahl hinter dem Doppelpunkt)");
-                  port.setInputType(InputType.TYPE_CLASS_NUMBER);
-                  final EditText code = new EditText(this);
-                  code.setHint("Kopplungscode (6 Ziffern)");
-                  code.setInputType(InputType.TYPE_CLASS_NUMBER);
-                  box.addView(port);
-                  box.addView(code);
-                  new AlertDialog.Builder(this)
-                          .setTitle("ADB koppeln")
-                          .setMessage("Das Fenster mit dem Kopplungscode (Gerät mit Kopplungscode koppeln) muss dabei geöffnet bleiben.")
-                          .setView(box)
-                          .setPositiveButton("Koppeln", (d, which) -> {
-                              final int p = num(port.getText().toString());
-                              final String c = code.getText().toString().trim();
-                              if (p <= 0 || c.isEmpty()) {
-                                  toast("Bitte Port und Code eintragen");
-                                  return;
-                              }
-                              toast("Koppeln…");
-                              new Thread(() -> {
-                                  String msg;
-                                  try {
-                                      Adb.pair(this, p, c);
-                                      try {
-                                          Adb.connect(this, 0);
-                                      } catch (Exception ignored) {
-                                      }
-                                      if (Adb.up(this)) {
-                                          Adb.selfGrant(this);
-                                          msg = "Gekoppelt und verbunden ✔";
-                                      } else {
-                                          msg = "Gekoppelt? Tippe jetzt auf 'ADB verbinden' und trage den Verbindungsport ein.";
-                                      }
-                                  } catch (Exception e) {
-                                      msg = "Koppeln fehlgeschlagen: " + e.getMessage();
-                                  }
-                                  final String m = msg;
-                                  runOnUiThread(() -> {
-                                      toast(m);
-                                      refresh();
-                                  });
-                              }).start();
-                          })
-                          .setNegativeButton("Abbrechen", null)
-                          .show();
-              }
-
               private void connectDialog() {
                   LinearLayout box = new LinearLayout(this);
                   box.setOrientation(LinearLayout.VERTICAL);
                   box.setPadding(dp(24), dp(8), dp(24), 0);
                   final EditText port = new EditText(this);
-                  port.setHint("Verbindungsport (leer = automatisch suchen)");
+                  port.setHint("Port (leer = automatisch: 5555, dann Suche)");
                   port.setInputType(InputType.TYPE_CLASS_NUMBER);
                   int saved = Vault.sp(this).getInt("adbport", 0);
                   if (saved > 0) port.setText(String.valueOf(saved));
                   box.addView(port);
                   new AlertDialog.Builder(this)
                           .setTitle("ADB verbinden")
-                          .setMessage("Den Port zeigt die Hauptseite von 'Drahtloses Debugging' (IP-Adresse & Port).")
+                          .setMessage("Wireless-ADB muss laufen (Developer Hub oder Trigger in QGO). Bei der Abfrage "
+                                  + "'USB-Debugging zulassen?' auf der Quest 'Immer zulassen' wählen.")
                           .setView(box)
                           .setPositiveButton("Verbinden", (d, which) -> {
                               final int p = Math.max(num(port.getText().toString()), 0);
                               toast("Verbinde…");
                               new Thread(() -> {
-                                  String err = "";
-                                  try {
-                                      Adb.connect(this, p);
-                                  } catch (Exception e) {
-                                      err = " (" + e.getMessage() + ")";
-                                  }
-                                  String msg;
-                                  if (Adb.up(this)) {
-                                      if (p > 0) Vault.sp(this).edit().putInt("adbport", p).apply();
-                                      Adb.selfGrant(this);
-                                      msg = "Verbunden ✔";
-                                  } else {
-                                      msg = "Keine Verbindung" + err + ". Ist 'Drahtloses Debugging' an und die App gekoppelt?";
-                                  }
-                                  final String m = msg;
+                                  boolean ok = Adb.connectSmart(this, p);
+                                  final String m = ok ? "Verbunden ✔"
+                                          : "Keine Verbindung: " + Adb.lastError + "  (Details unter 'Log anzeigen')";
                                   runOnUiThread(() -> {
                                       toast(m);
                                       refresh();
@@ -1263,74 +1512,77 @@ jobs:
                           .show();
               }
 
+              private void runSelfTest() {
+                  if (MoverService.busy) {
+                      toast("Es läuft gerade ein Vorgang.");
+                      return;
+                  }
+                  toast("Selbsttest läuft…");
+                  new Thread(() -> {
+                      if (!Adb.up(this)) Adb.connectSmart(this, Vault.sp(this).getInt("adbport", 0));
+                      final String res = Adb.connected ? SelfTest.run(this)
+                              : "✘ ADB nicht verbunden (" + Adb.lastError + ")\nBitte zuerst 'ADB verbinden'.";
+                      runOnUiThread(() -> {
+                          refresh();
+                          showText("Selbsttest", res, true);
+                      });
+                  }).start();
+              }
+
+              private void showText(String title, String msg, boolean withLogButton) {
+                  TextView tv = new TextView(this);
+                  tv.setText(msg);
+                  tv.setTextSize(14);
+                  tv.setTextIsSelectable(true);
+                  tv.setPadding(dp(20), dp(8), dp(20), dp(8));
+                  ScrollView sv = new ScrollView(this);
+                  sv.addView(tv);
+                  AlertDialog.Builder bd = new AlertDialog.Builder(this).setTitle(title).setView(sv)
+                          .setPositiveButton("OK", null);
+                  if (withLogButton) bd.setNeutralButton("Log anzeigen", (d, which) -> showLog());
+                  bd.show();
+              }
+
+              private void showLog() {
+                  final String path = Lg.export();
+                  String txt = Lg.read(15000);
+                  if (txt.isEmpty()) txt = "(Das Log ist noch leer)";
+                  TextView tv = new TextView(this);
+                  tv.setText(txt);
+                  tv.setTextSize(12);
+                  tv.setTextIsSelectable(true);
+                  tv.setPadding(dp(16), dp(8), dp(16), dp(8));
+                  final ScrollView sv = new ScrollView(this);
+                  sv.addView(tv);
+                  sv.post(() -> sv.fullScroll(View.FOCUS_DOWN));
+                  new AlertDialog.Builder(this)
+                          .setTitle(path.isEmpty() ? "Log" : "Log (Kopie: " + path + ")")
+                          .setView(sv)
+                          .setPositiveButton("Kopieren", (d, which) -> {
+                              ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                              cm.setPrimaryClip(ClipData.newPlainText("GameVault-Log", Lg.read(200000)));
+                              toast("Log in die Zwischenablage kopiert");
+                          })
+                          .setNeutralButton("Löschen", (d, which) -> {
+                              Lg.clear();
+                              toast("Log gelöscht");
+                          })
+                          .setNegativeButton("Schließen", null)
+                          .show();
+              }
+
               private void showHelp() {
-                  String msg = "Die normalen Quest-Einstellungen haben keine ADB-Option. Sie steckt in den "
-                          + "versteckten Android-Einstellungen.\n\n"
-                          + "1. Tippe auf 'Android-Einstellungen öffnen' und wähle Variante 1. Tippe in der App-Info "
-                          + "auf 'Öffnen'. Erscheint nichts, schau über die Meta-Taste in die geöffneten Fenster.\n\n"
-                          + "2. In den Android-Einstellungen: ganz unten 'Info zum Headset' (About headset), dort "
-                          + "7-mal auf 'Build-Nummer' tippen. Danach unter System → Entwickleroptionen "
-                          + "'Drahtloses Debugging' einschalten und 'Immer in diesem Netzwerk zulassen' wählen.\n\n"
-                          + "3. Auf 'Drahtloses Debugging' tippen, dann 'Gerät mit Kopplungscode koppeln'. Es erscheinen "
-                          + "Code und 'IP-Adresse & Port'. Dieses Fenster offen lassen und neben GameVault stellen.\n\n"
-                          + "4. In GameVault 'ADB koppeln': Port (Zahl hinter dem Doppelpunkt) und Code eintragen.\n\n"
-                          + "5. Falls es nicht von selbst verbindet: 'ADB verbinden' und den Port von der Hauptseite "
-                          + "'Drahtloses Debugging' eintragen.\n\n"
-                          + "Nach einem Neustart der Quest schaltet GameVault das Drahtlose Debugging selbst wieder ein. "
-                          + "Bestätige dann ggf. die Abfrage 'Immer zulassen'.";
-                  new AlertDialog.Builder(this)
-                          .setTitle("Anleitung")
-                          .setMessage(msg)
-                          .setPositiveButton("Android-Einstellungen öffnen", (d, which) -> settingsMenu())
-                          .setNegativeButton("Schließen", null)
-                          .show();
-              }
-
-              private void settingsMenu() {
-                  final String[] names = {
-                          "1. App-Info der Android-Einstellungen (empfohlen)",
-                          "2. Android-Einstellungen direkt starten",
-                          "3. Info zum Headset (Build-Nummer)",
-                          "4. Entwickleroptionen direkt",
-                          "5. Drahtloses Debugging direkt"
-                  };
-                  new AlertDialog.Builder(this)
-                          .setTitle("Android-Einstellungen öffnen")
-                          .setItems(names, (d, which) -> openSettingsVariant(which))
-                          .setNegativeButton("Schließen", null)
-                          .show();
-              }
-
-              private void openSettingsVariant(int which) {
-                  Intent i;
-                  switch (which) {
-                      case 0:
-                          i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:com.android.settings"));
-                          break;
-                      case 1:
-                          i = getPackageManager().getLaunchIntentForPackage("com.android.settings");
-                          if (i == null) i = new Intent().setClassName("com.android.settings", "com.android.settings.Settings");
-                          break;
-                      case 2:
-                          i = new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS).setPackage("com.android.settings");
-                          break;
-                      case 3:
-                          i = new Intent().setClassName("com.android.settings",
-                                  "com.android.settings.Settings$DevelopmentSettingsDashboardActivity");
-                          break;
-                      default:
-                          i = new Intent("android.settings.WIRELESS_DEBUGGING_SETTINGS").setPackage("com.android.settings");
-                          break;
-                  }
-                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                  try {
-                      startActivity(i);
-                      toast("Variante " + (which + 1) + " gestartet. Falls nichts zu sehen ist: Meta-Taste drücken und "
-                              + "die geöffneten Fenster prüfen.");
-                  } catch (Exception e) {
-                      toast("Variante " + (which + 1) + " geht nicht (" + e.getClass().getSimpleName() + "). "
-                              + "Bitte eine andere Variante probieren.");
-                  }
+                  String msg = "Verbindung ohne Kopplungscode:\n\n"
+                          + "1. Wireless-ADB starten: im Meta Developer Hub (Gerät → Wireless) oder per Trigger "
+                          + "in Quest Games Optimizer.\n\n"
+                          + "2. In GameVault 'ADB verbinden' tippen (Port leer lassen). Bei der Abfrage "
+                          + "'USB-Debugging zulassen?' auf der Quest 'Immer zulassen' wählen.\n\n"
+                          + "3. 'Selbsttest' tippen. Er prüft den ganzen Weg, ohne ein Spiel anzufassen. "
+                          + "Der erste mit ✘ markierte Schritt zeigt, wo es hakt.\n\n"
+                          + "4. Bei Problemen: 'Log anzeigen'. Das Log wird zusätzlich nach "
+                          + "Download/GameVault-Log.txt kopiert.\n\n"
+                          + "5. Danach ein Spiel hinzufügen und mit 'Auf USB schieben' sichern.";
+                  showText("Hilfe", msg, false);
               }
 
               // ---------- Aktionen ----------
@@ -1338,9 +1590,20 @@ jobs:
               private void startJob(String action, String pkg) {
                   if (MoverService.busy) return;
                   if (!Environment.isExternalStorageManager()) {
-                      showHelp();
+                      toast("Dateizugriff fehlt – versuche ihn über ADB zu erteilen…");
+                      new Thread(() -> {
+                          if (!Adb.up(this)) Adb.connectSmart(this, Vault.sp(this).getInt("adbport", 0));
+                          if (Adb.connected) Adb.afterConnect(this);
+                          runOnUiThread(() -> {
+                              refresh();
+                              toast(Environment.isExternalStorageManager()
+                                      ? "Dateizugriff erteilt – bitte noch einmal tippen."
+                                      : "Dateizugriff fehlt noch. Bitte 'ADB verbinden' ausführen.");
+                          });
+                      }).start();
                       return;
                   }
+                  Lg.i("Start: " + action + " " + pkg);
                   Intent i = new Intent(this, MoverService.class).setAction(action).putExtra(MoverService.EXTRA_PKG, pkg);
                   startForegroundService(i);
               }
@@ -1364,13 +1627,16 @@ jobs:
               private void launchGame(String pkg) {
                   Intent i = launchIntent(pkg);
                   if (i == null) {
+                      Lg.i("Kein Startintent für " + pkg);
                       toast("Kein Startintent für " + pkg);
                       return;
                   }
                   i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                   try {
+                      Lg.i("Starte Spiel " + pkg);
                       startActivity(i);
                   } catch (Exception e) {
+                      Lg.e("Spielstart fehlgeschlagen", e);
                       toast("Start fehlgeschlagen: " + e.getMessage());
                   }
               }
@@ -1398,6 +1664,7 @@ jobs:
                               g.paths.add("Android/obb/" + g.pkg);
                               g.paths.add("Android/data/" + g.pkg);
                               Vault.update(this, g);
+                              Lg.i("Spiel hinzugefügt: " + g.pkg);
                               buildGames();
                           })
                           .setNegativeButton("Abbrechen", null)
@@ -1459,21 +1726,28 @@ jobs:
                   return s;
               }
 
-              /** Zeigt, wo die Daten eines Spiels gerade liegen (Quest / USB). */
+              /** Zeigt, wo die Daten eines Spiels liegen (Quest per Shell / USB), samt Fehlertext. */
               private void checkGame(Vault.Game g) {
                   new Thread(() -> {
                       StringBuilder sb = new StringBuilder();
-                      boolean adb = Adb.up(this);
-                      if (!adb) sb.append("ADB nicht verbunden – Größen auf der Quest unbekannt.\n\n");
+                      boolean adb = Adb.up(this) || Adb.connectSmart(this, Vault.sp(this).getInt("adbport", 0));
+                      if (!adb) sb.append("✘ ADB nicht verbunden (").append(Adb.lastError).append(")\n\n");
                       List<File> usb = Vault.usbVolumes(this);
                       for (String rel : g.paths) {
-                          String quest = "–";
-                          if (adb) {
+                          String quest;
+                          if (!adb) {
+                              quest = "unbekannt (kein ADB)";
+                          } else {
                               try {
-                                  String o = Adb.sh(this, "du -sk " + Adb.q(Vault.origPath(rel)));
-                                  long kb = Long.parseLong(o.trim().split("\\s+")[0]);
-                                  quest = Vault.fmt(kb * 1024);
-                              } catch (Exception ignored) {
+                                  Adb.Res r = Adb.raw(this, "du -sk " + Adb.q(Vault.origPath(rel)), false);
+                                  if (r.rc == 0) {
+                                      long kb = Long.parseLong(r.out.trim().split("\\s+")[0]);
+                                      quest = Vault.fmt(kb * 1024);
+                                  } else {
+                                      quest = "nicht vorhanden / kein Zugriff (" + r.out.replace('\n', ' ') + ")";
+                                  }
+                              } catch (Exception e) {
+                                  quest = "Fehler: " + e.getMessage();
                               }
                           }
                           String onUsb = "–";
@@ -1481,14 +1755,11 @@ jobs:
                               File u = new File(usb.get(0), Vault.VAULT_DIR + "/" + g.pkg + "/" + rel);
                               if (u.exists()) onUsb = Vault.fmt(Vault.treeSize(u));
                           }
-                          sb.append(rel).append("\nQuest: ").append(quest).append("   USB: ").append(onUsb).append("\n\n");
+                          sb.append(rel).append("\nQuest: ").append(quest).append("\nUSB: ").append(onUsb).append("\n\n");
                       }
+                      Lg.i("PRÜFEN " + g.pkg + ":\n" + sb.toString().trim());
                       final String msg = sb.toString().trim();
-                      runOnUiThread(() -> new AlertDialog.Builder(this)
-                              .setTitle("Status: " + g.label)
-                              .setMessage(msg)
-                              .setPositiveButton("OK", null)
-                              .show());
+                      runOnUiThread(() -> showText("Status: " + g.label, msg, true));
                   }).start();
               }
 
