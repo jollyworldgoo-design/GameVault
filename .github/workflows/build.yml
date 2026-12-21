@@ -72,8 +72,8 @@ jobs:
                   applicationId "com.gamevault.quest"
                   minSdk 30
                   targetSdk 32
-                  versionCode 5
-                  versionName "2.3"
+                  versionCode 6
+                  versionName "2.4"
               }
 
               compileOptions {
@@ -232,12 +232,19 @@ jobs:
           cat > app/src/main/java/com/gamevault/quest/Lg.java <<'GVEOF'
           package com.gamevault.quest;
 
+          import android.content.ContentResolver;
+          import android.content.ContentUris;
+          import android.content.ContentValues;
           import android.content.Context;
+          import android.database.Cursor;
+          import android.net.Uri;
           import android.os.Environment;
+          import android.provider.MediaStore;
 
           import java.io.File;
           import java.io.FileInputStream;
           import java.io.FileOutputStream;
+          import java.io.OutputStream;
           import java.io.PrintWriter;
           import java.io.StringWriter;
           import java.nio.charset.StandardCharsets;
@@ -249,11 +256,13 @@ jobs:
           final class Lg {
               private static final long MAX = 400000;
               private static File file;
+              private static Context app;
 
               private Lg() {
               }
 
               static synchronized void init(Context c) {
+                  app = c.getApplicationContext();
                   if (file == null) file = new File(c.getApplicationContext().getFilesDir(), "gamevault.log");
               }
 
@@ -317,20 +326,53 @@ jobs:
                   }
               }
 
-              /** Kopiert das Log nach /sdcard/Download/GameVault-Log.txt (sofern erlaubt). */
+              /**
+               * Speichert das Log an zwei Stellen, die ohne Sonderrechte funktionieren:
+               * 1. Android/data/com.gamevault.quest/files/GameVault-Log.txt (in der Quest-Dateien-App sichtbar)
+               * 2. Download/GameVault-Log.txt (über MediaStore)
+               * Rückgabe: Beschreibung der geschriebenen Orte (leer, wenn nichts klappte).
+               */
               static synchronized String export() {
+                  if (app == null) return "";
+                  String text = read(300000);
+                  StringBuilder where = new StringBuilder();
                   try {
-                      File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                      dir.mkdirs();
-                      File out = new File(dir, "GameVault-Log.txt");
-                      String text = read(300000);
-                      try (FileOutputStream o = new FileOutputStream(out)) {
-                          o.write(text.getBytes(StandardCharsets.UTF_8));
+                      File d = app.getExternalFilesDir(null);
+                      if (d != null) {
+                          d.mkdirs();
+                          File out = new File(d, "GameVault-Log.txt");
+                          try (FileOutputStream o = new FileOutputStream(out)) {
+                              o.write(text.getBytes(StandardCharsets.UTF_8));
+                          }
+                          where.append(out.getPath());
                       }
-                      return out.getPath();
-                  } catch (Exception e) {
-                      return "";
+                  } catch (Exception ignored) {
                   }
+                  try {
+                      ContentResolver cr = app.getContentResolver();
+                      Uri coll = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                      Uri uri = null;
+                      try (Cursor cu = cr.query(coll, new String[]{MediaStore.MediaColumns._ID},
+                              MediaStore.MediaColumns.DISPLAY_NAME + "=?", new String[]{"GameVault-Log.txt"}, null)) {
+                          if (cu != null && cu.moveToFirst()) uri = ContentUris.withAppendedId(coll, cu.getLong(0));
+                      }
+                      if (uri == null) {
+                          ContentValues v = new ContentValues();
+                          v.put(MediaStore.MediaColumns.DISPLAY_NAME, "GameVault-Log.txt");
+                          v.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                          v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                          uri = cr.insert(coll, v);
+                      }
+                      if (uri != null) {
+                          try (OutputStream o = cr.openOutputStream(uri, "wt")) {
+                              o.write(text.getBytes(StandardCharsets.UTF_8));
+                          }
+                          if (where.length() > 0) where.append("\n");
+                          where.append("Download/GameVault-Log.txt");
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return where.toString();
               }
           }
           GVEOF
@@ -440,6 +482,19 @@ jobs:
               static synchronized Mgr get(Context c) throws Exception {
                   if (instance == null) instance = new Mgr(c.getApplicationContext());
                   return instance;
+              }
+
+              /** Löscht den gespeicherten Schlüssel; beim nächsten Verbinden fragt die Quest neu nach. */
+              static synchronized void resetKey(Context c) {
+                  try {
+                      if (instance != null) instance.close();
+                  } catch (Exception ignored) {
+                  }
+                  instance = null;
+                  connected = false;
+                  new File(c.getFilesDir(), "adbkey.pk8").delete();
+                  new File(c.getFilesDir(), "adbkey.x509").delete();
+                  Lg.i("ADB: Schlüssel gelöscht");
               }
 
               /** Text für die Shell in Anführungszeichen setzen. */
@@ -791,7 +846,39 @@ jobs:
 
               // ---------- USB ----------
 
+              /** Alle Kandidaten für den Stick (für die Auswahl und den USB-Test). */
+              static List<File> usbCandidates(Context c) {
+                  List<File> out = new ArrayList<>();
+                  java.util.Set<String> seen = new java.util.HashSet<>();
+                  for (File f : autoVolumes(c)) if (seen.add(f.getPath())) out.add(f);
+                  for (String root : new String[]{"/storage", "/mnt/media_rw"}) {
+                      File[] l = new File(root).listFiles();
+                      if (l == null) continue;
+                      for (File f : l) {
+                          String n = f.getName();
+                          if (n.equals("emulated") || n.equals("self") || !f.isDirectory()) continue;
+                          if (seen.add(f.getPath())) out.add(f);
+                      }
+                  }
+                  return out;
+              }
+
+              /** Gewählter Stick (falls vorhanden) zuerst, sonst automatische Erkennung. */
               static List<File> usbVolumes(Context c) {
+                  List<File> out = new ArrayList<>();
+                  String chosen = sp(c).getString("usbpath", null);
+                  if (chosen != null) {
+                      File f = new File(chosen);
+                      if (f.exists()) {
+                          out.add(f);
+                          return out;
+                      }
+                  }
+                  out.addAll(autoVolumes(c));
+                  return out;
+              }
+
+              private static List<File> autoVolumes(Context c) {
                   List<File> out = new ArrayList<>();
                   try {
                       StorageManager sm = (StorageManager) c.getSystemService(Context.STORAGE_SERVICE);
@@ -1123,7 +1210,7 @@ jobs:
 
               private static List<String> candidates(Context c) {
                   Set<String> out = new LinkedHashSet<>();
-                  for (File v : Vault.usbVolumes(c)) {
+                  for (File v : Vault.usbCandidates(c)) {
                       out.add(v.getPath());
                       String n = v.getName();
                       if (n.matches("[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}") || n.length() > 8) {
@@ -1586,6 +1673,11 @@ jobs:
                   rowB.addView(smallBtn("Hilfe", false, v -> showHelp()), w());
                   root.addView(rowB, lp());
 
+                  LinearLayout rowC = row();
+                  rowC.addView(smallBtn("USB-Stick wählen", false, v -> chooseUsb()), w());
+                  rowC.addView(smallBtn("Dateizugriff", false, v -> openFilesSettings()), w());
+                  root.addView(rowC, lp());
+
                   graceBtn = button("", v -> {
                       int cur = Vault.sp(this).getInt("grace2", 20);
                       int idx = 0;
@@ -1735,6 +1827,53 @@ jobs:
                                   });
                               }).start();
                           })
+                          .setNeutralButton("Schlüssel zurücksetzen", (d, which) -> {
+                              Adb.resetKey(this);
+                              toast("Schlüssel gelöscht. Jetzt neu verbinden und die Abfrage auf der Quest bestätigen.");
+                              refresh();
+                          })
+                          .setNegativeButton("Abbrechen", null)
+                          .show();
+              }
+
+              private void openFilesSettings() {
+                  try {
+                      Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                              android.net.Uri.parse("package:" + getPackageName()));
+                      startActivity(i);
+                  } catch (Exception e) {
+                      Lg.e("Dateizugriff-Einstellung nicht öffenbar", e);
+                      try {
+                          startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                      } catch (Exception e2) {
+                          Lg.e("Dateizugriff-Liste nicht öffenbar", e2);
+                          toast("Diese Einstellung gibt es auf der Quest nicht. Bitte 'ADB verbinden' nutzen.");
+                      }
+                  }
+              }
+
+              private void chooseUsb() {
+                  final List<File> cands = Vault.usbCandidates(this);
+                  final List<String> labels = new ArrayList<>();
+                  labels.add("Automatisch erkennen");
+                  for (File f : cands) {
+                      labels.add(f.getPath() + "\nfrei " + Vault.fmt(f.getUsableSpace())
+                              + (f.canWrite() ? "  · schreibbar" : "  · nicht schreibbar"));
+                  }
+                  String cur = Vault.sp(this).getString("usbpath", null);
+                  new AlertDialog.Builder(this)
+                          .setTitle("USB-Stick wählen" + (cur == null ? "" : " (jetzt: " + cur + ")"))
+                          .setItems(labels.toArray(new String[0]), (d, which) -> {
+                              if (which == 0) {
+                                  Vault.sp(this).edit().remove("usbpath").apply();
+                                  toast("Automatische Erkennung");
+                              } else {
+                                  Vault.sp(this).edit().putString("usbpath", cands.get(which - 1).getPath()).apply();
+                                  toast("Gewählt: " + cands.get(which - 1).getPath());
+                              }
+                              Lg.i("USB-Auswahl: " + Vault.sp(this).getString("usbpath", "automatisch"));
+                              refresh();
+                          })
                           .setNegativeButton("Abbrechen", null)
                           .show();
               }
@@ -1786,6 +1925,7 @@ jobs:
                   final String path = Lg.export();
                   String txt = Lg.read(15000);
                   if (txt.isEmpty()) txt = "(Das Log ist noch leer)";
+                  if (!path.isEmpty()) txt = "Gespeichert in:\n" + path + "\n\n" + txt;
                   TextView tv = new TextView(this);
                   tv.setText(txt);
                   tv.setTextSize(12);
@@ -1795,7 +1935,7 @@ jobs:
                   sv.addView(tv);
                   sv.post(() -> sv.fullScroll(View.FOCUS_DOWN));
                   new AlertDialog.Builder(this)
-                          .setTitle(path.isEmpty() ? "Log" : "Log (Kopie: " + path + ")")
+                          .setTitle(path.isEmpty() ? "Log (Speichern nicht möglich)" : "Log")
                           .setView(sv)
                           .setPositiveButton("Kopieren", (d, which) -> {
                               ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
