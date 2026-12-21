@@ -72,8 +72,8 @@ jobs:
                   applicationId "com.gamevault.quest"
                   minSdk 30
                   targetSdk 32
-                  versionCode 6
-                  versionName "2.4"
+                  versionCode 7
+                  versionName "2.5"
               }
 
               compileOptions {
@@ -671,7 +671,7 @@ jobs:
                           + "if [ -e \"$D\" ]; then cp -a \"$S/.\" \"$D/\" && rm -rf \"$S\"; "
                           + "else mv \"$S\" \"$D\"; fi; "
                           + "fi";
-                  if (dst.startsWith("/sdcard/" + Vault.STAGE_DIR + "/")) {
+                  if (Vault.isStagePath(dst)) {
                       // Zwischenordner für die App les-/schreibbar machen (Besitzer bleibt sonst 'shell')
                       s = "(" + s + ") && { chmod -R a+rwX " + q(dst) + " 2>/dev/null; true; }";
                   }
@@ -698,6 +698,7 @@ jobs:
 
           import android.content.Context;
           import android.content.SharedPreferences;
+          import android.net.Uri;
           import android.os.Environment;
           import android.os.storage.StorageManager;
           import android.os.storage.StorageVolume;
@@ -709,6 +710,8 @@ jobs:
           import java.io.FileInputStream;
           import java.io.FileOutputStream;
           import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
           import java.util.ArrayList;
           import java.util.List;
           import java.util.Locale;
@@ -724,11 +727,30 @@ jobs:
 
               /** Zwischenordner auf der Quest (Sicht der Shell). */
               static String stagePath(String pkg, String rel) {
-                  return "/sdcard/" + STAGE_DIR + "/" + pkg + "/" + rel;
+                  return shellPath(stageBase) + "/" + pkg + "/" + rel;
+              }
+
+              private static File stageBase = new File(Environment.getExternalStorageDirectory(), STAGE_DIR);
+
+              /** Zwischenordner liegt im eigenen Ordner der App (dort darf die App immer lesen und schreiben). */
+              static void init(Context c) {
+                  File d = c.getApplicationContext().getExternalFilesDir(null);
+                  if (d != null) stageBase = new File(d, "staging");
               }
 
               static File stageGameDir(String pkg) {
-                  return new File(Environment.getExternalStorageDirectory(), STAGE_DIR + "/" + pkg);
+                  return new File(stageBase, pkg);
+              }
+
+              /** Pfad aus Sicht der Shell. */
+              static String shellPath(File f) {
+                  String p = f.getAbsolutePath();
+                  if (p.startsWith("/storage/emulated/0/")) p = "/sdcard/" + p.substring("/storage/emulated/0/".length());
+                  return p;
+              }
+
+              static boolean isStagePath(String shellPath) {
+                  return shellPath.startsWith(shellPath(stageBase) + "/");
               }
 
               /** Löscht leere Ordner (nicht leere bleiben unangetastet). */
@@ -920,9 +942,13 @@ jobs:
               }
 
               /** toStage = true: USB -> Zwischenordner, sonst Zwischenordner -> USB. */
-              static void transfer(Game g, File usbRoot, boolean toStage, Tracker t, List<String> warnings)
+              static void transfer(Context c, Game g, File usbRoot, boolean toStage, Tracker t, List<String> warnings)
                       throws IOException {
-                  File root = Environment.getExternalStorageDirectory();
+                  if (UsbSaf.tree(c) != null) {
+                      transferSaf(c, g, toStage, t, warnings);
+                      return;
+                  }
+                  File root = stageBase;
                   File stageGame = stageGameDir(g.pkg);
                   File vaultGame = new File(usbRoot, VAULT_DIR + "/" + g.pkg);
                   List<File[]> jobs = new ArrayList<>();
@@ -963,6 +989,175 @@ jobs:
                       }
                   }
                   Lg.i("TRANSFER fertig (" + warnings.size() + " Warnungen)");
+              }
+
+              // ---------- USB über Dateiauswahl (SAF) ----------
+
+              private static void transferSaf(Context c, Game g, boolean toStage, Tracker t, List<String> warnings)
+                      throws IOException {
+                  Uri tree = UsbSaf.tree(c);
+                  String rootId = UsbSaf.rootId(tree);
+                  File stageGame = stageGameDir(g.pkg);
+                  stageGame.mkdirs();
+                  Lg.i("TRANSFER (Dateiauswahl) " + (toStage ? "USB -> Zwischenordner" : "Zwischenordner -> USB")
+                          + " | " + g.pkg + " | Stick-Ordner " + rootId);
+                  t.total = 0;
+                  t.done = 0;
+                  if (toStage) {
+                      List<UsbSaf.Doc> docs = new ArrayList<>();
+                      List<File> dsts = new ArrayList<>();
+                      for (String rel : g.paths) {
+                          List<String> segs = new ArrayList<>();
+                          segs.add(g.pkg);
+                          for (String x : rel.split("/")) if (!x.isEmpty()) segs.add(x);
+                          String last = segs.remove(segs.size() - 1);
+                          String parent = UsbSaf.walk(c, tree, rootId, segs, false);
+                          UsbSaf.Doc d = parent == null ? null : UsbSaf.child(c, tree, parent, last);
+                          if (d == null) {
+                              Lg.i("TRANSFER übersprungen (nicht auf dem Stick): " + g.pkg + "/" + rel);
+                              continue;
+                          }
+                          docs.add(d);
+                          dsts.add(new File(stageGame, rel));
+                          t.total += UsbSaf.treeSize(c, tree, d);
+                      }
+                      Lg.i("TRANSFER Menge " + fmt(t.total) + ", Quellen " + docs.size());
+                      long free = stageBase.getParentFile() != null ? stageBase.getParentFile().getUsableSpace()
+                              : Environment.getExternalStorageDirectory().getUsableSpace();
+                      if (docs.size() > 0 && t.total + 100L * 1024 * 1024 > free) {
+                          throw new IOException("Zu wenig Platz auf der Quest: " + fmt(t.total) + " nötig, " + fmt(free) + " frei");
+                      }
+                      for (int i = 0; i < docs.size(); i++) {
+                          try {
+                              saf2file(c, tree, docs.get(i), dsts.get(i), t);
+                          } catch (Cancelled x) {
+                              throw x;
+                          } catch (IOException e) {
+                              Lg.e("TRANSFER Fehler bei " + docs.get(i).name, e);
+                              warnings.add(docs.get(i).name + ": " + e.getMessage());
+                          }
+                      }
+                  } else {
+                      List<String> rels = new ArrayList<>();
+                      for (String rel : g.paths) {
+                          File src = new File(stageGame, rel);
+                          if (src.exists()) {
+                              rels.add(rel);
+                              t.total += treeSize(src);
+                          } else {
+                              Lg.i("TRANSFER übersprungen (Quelle fehlt): " + src.getPath());
+                          }
+                      }
+                      Lg.i("TRANSFER Menge " + fmt(t.total));
+                      for (String rel : rels) {
+                          List<String> segs = new ArrayList<>();
+                          segs.add(g.pkg);
+                          for (String x : rel.split("/")) if (!x.isEmpty()) segs.add(x);
+                          segs.remove(segs.size() - 1);
+                          try {
+                              String parent = UsbSaf.walk(c, tree, rootId, segs, true);
+                              file2saf(c, tree, new File(stageGame, rel), parent, t);
+                          } catch (Cancelled x) {
+                              throw x;
+                          } catch (IOException e) {
+                              Lg.e("TRANSFER Fehler bei " + rel, e);
+                              warnings.add(rel + ": " + e.getMessage());
+                          }
+                      }
+                  }
+                  Lg.i("TRANSFER fertig (" + warnings.size() + " Warnungen)");
+              }
+
+              private static void saf2file(Context c, Uri tree, UsbSaf.Doc d, File dst, Tracker t) throws IOException {
+                  if (d.dir) {
+                      if (!dst.exists() && !dst.mkdirs()) throw new IOException("Ordner nicht anlegbar: " + dst);
+                      for (UsbSaf.Doc x : UsbSaf.list(c, tree, d.id)) saf2file(c, tree, x, new File(dst, x.name), t);
+                      UsbSaf.delete(c, tree, d.id);
+                      return;
+                  }
+                  if (d.name.endsWith(".vpart")) return;
+                  if (dst.isFile() && dst.length() == d.size) {
+                      t.add(d.size, d.name);
+                      UsbSaf.delete(c, tree, d.id);
+                      return;
+                  }
+                  File parent = dst.getParentFile();
+                  if (parent != null && !parent.exists() && !parent.mkdirs()) throw new IOException("Ordner nicht anlegbar: " + parent);
+                  File part = new File(parent, dst.getName() + ".vpart");
+                  boolean ok = false;
+                  if (d.size > 50L * 1024 * 1024) Lg.i("KOPIERE (USB) " + d.name + " (" + fmt(d.size) + ")");
+                  try (InputStream in = UsbSaf.in(c, tree, d.id); FileOutputStream out = new FileOutputStream(part)) {
+                      byte[] buf = new byte[4 * 1024 * 1024];
+                      int n;
+                      while ((n = in.read(buf)) > 0) {
+                          out.write(buf, 0, n);
+                          t.add(n, d.name);
+                      }
+                      out.getFD().sync();
+                      ok = true;
+                  } finally {
+                      if (!ok) part.delete();
+                  }
+                  if (d.size >= 0 && part.length() != d.size) {
+                      long got = part.length();
+                      part.delete();
+                      throw new IOException("Größe stimmt nicht: " + d.name + " (" + got + " statt " + d.size + ")");
+                  }
+                  if (dst.exists() && !dst.delete()) throw new IOException("Ziel nicht überschreibbar: " + dst);
+                  if (!part.renameTo(dst)) throw new IOException("Umbenennen fehlgeschlagen: " + dst);
+                  UsbSaf.delete(c, tree, d.id);
+              }
+
+              private static void file2saf(Context c, Uri tree, File src, String parentId, Tracker t) throws IOException {
+                  if (src.isDirectory()) {
+                      String id = UsbSaf.ensureDir(c, tree, parentId, src.getName());
+                      File[] l = src.listFiles();
+                      if (l == null) throw new IOException("Ordner nicht lesbar: " + src);
+                      for (File x : l) file2saf(c, tree, x, id, t);
+                      src.delete();
+                      return;
+                  }
+                  if (src.getName().endsWith(".vpart")) {
+                      src.delete();
+                      return;
+                  }
+                  long len = src.length();
+                  UsbSaf.Doc ex = UsbSaf.child(c, tree, parentId, src.getName());
+                  if (ex != null && !ex.dir && ex.size == len) {
+                      t.add(len, src.getName());
+                      if (!src.delete()) throw new IOException("Quelle nicht löschbar: " + src);
+                      return;
+                  }
+                  if (ex != null) UsbSaf.delete(c, tree, ex.id);
+                  String id = UsbSaf.createFile(c, tree, parentId, src.getName());
+                  boolean ok = false;
+                  if (len > 50L * 1024 * 1024) Lg.i("KOPIERE (auf USB) " + src.getName() + " (" + fmt(len) + ")");
+                  try (FileInputStream in = new FileInputStream(src); OutputStream out = UsbSaf.out(c, tree, id)) {
+                      byte[] buf = new byte[4 * 1024 * 1024];
+                      int n;
+                      while ((n = in.read(buf)) > 0) {
+                          out.write(buf, 0, n);
+                          t.add(n, src.getName());
+                      }
+                      ok = true;
+                  } finally {
+                      if (!ok) {
+                          try {
+                              UsbSaf.delete(c, tree, id);
+                          } catch (Exception ignored) {
+                          }
+                      }
+                  }
+                  UsbSaf.Doc d = UsbSaf.stat(c, tree, id);
+                  if (d == null || d.size != len) {
+                      try {
+                          UsbSaf.delete(c, tree, id);
+                      } catch (Exception ignored) {
+                      }
+                      throw new IOException("Größe auf dem Stick stimmt nicht: " + src.getName() + " ("
+                              + (d == null ? "?" : d.size) + " statt " + len + ")");
+                  }
+                  if (!src.delete()) throw new IOException("Quelle nicht löschbar: " + src);
               }
 
               static void moveTree(File src, File dst, Tracker t) throws IOException {
@@ -1107,6 +1302,10 @@ jobs:
                   if (ok) ok = step(sb, "5. App schreibt in den Zwischenordner", () ->
                           writeText(new File(stageDir, "b.txt"), "world"));
                   if (ok) ok = step(sb, "6. App schreibt auf den USB-Stick", () -> {
+                      if (UsbSaf.tree(c) != null) {
+                          UsbSaf.probe(c, 1024);
+                          return;
+                      }
                       if (usbs.isEmpty()) throw new IOException("kein USB-Stick gefunden");
                       File d = new File(usbs.get(0), Vault.VAULT_DIR + "/_selftest");
                       if (!d.exists() && !d.mkdirs()) throw new IOException("Ordner nicht anlegbar: " + d);
@@ -1127,7 +1326,7 @@ jobs:
                   step(sb, "9. Aufräumen", () -> {
                       try {
                           Adb.sh(c, "rm -rf " + Adb.q(orig) + " " + Adb.q(Vault.origPath("Android/obb/" + pkg))
-                                  + " " + Adb.q("/sdcard/" + Vault.STAGE_DIR + "/_selftest"));
+                                  + " " + Adb.q(Vault.shellPath(Vault.stageGameDir("_selftest"))));
                       } catch (Exception e) {
                           Lg.i("SELBSTTEST Aufräumen teilweise: " + e.getMessage());
                       }
@@ -1249,10 +1448,28 @@ jobs:
                   sb.append("Alle Dateien verwalten: ").append(mgr ? "JA" : "NEIN").append('\n');
                   Lg.i("USBTEST isExternalStorageManager=" + mgr);
 
+                  boolean safOk = false;
+                  if (UsbSaf.tree(c) != null) {
+                      sb.append("\nGewählter Stick (Dateiauswahl): ").append(UsbSaf.tree(c)).append('\n');
+                      boolean a = step(sb, "Stick-Ordner lesen", () -> {
+                          android.net.Uri tr = UsbSaf.tree(c);
+                          int n = UsbSaf.list(c, tr, UsbSaf.rootId(tr)).size();
+                          Lg.i("USBTEST SAF Einträge im Ordner: " + n);
+                      });
+                      if (a) a = step(sb, "Kleine Datei schreiben, prüfen, zurücklesen, löschen",
+                              () -> UsbSaf.probe(c, 1024));
+                      if (a) a = step(sb, "64-MB-Datei schreiben, prüfen, zurücklesen, löschen",
+                              () -> UsbSaf.probe(c, 64L << 20));
+                      safOk = a;
+                      sb.append(a ? "  => Dateiauswahl-Modus funktioniert\n" : "  => Dateiauswahl-Modus funktioniert NICHT\n");
+                  } else {
+                      sb.append("\nKein Stick per Dateiauswahl gewählt (Button 'USB-Stick wählen').\n");
+                  }
+                  sb.append("\n--- Zusatz: direkter Pfad-Zugriff ---\n");
                   List<String> paths = candidates(c);
                   if (paths.isEmpty()) {
-                      sb.append("\n✘ Kein USB-Stick gefunden (nicht eingebunden?).\n");
-                      Lg.i("USBTEST kein Stick");
+                      sb.append("✘ Kein USB-Stick als Pfad gefunden (nicht eingebunden?).\n");
+                      Lg.i("USBTEST kein Stick als Pfad");
                       Lg.export();
                       return sb.toString();
                   }
@@ -1325,7 +1542,9 @@ jobs:
                   }
 
                   sb.append('\n');
-                  if (okPaths > 0) {
+                  if (safOk) {
+                      sb.append("Ergebnis: Der Stick per Dateiauswahl ist benutzbar. Das reicht für GameVault.\n");
+                  } else if (okPaths > 0) {
                       sb.append("Ergebnis: Schreiben auf den USB-Stick funktioniert (").append(okPaths)
                               .append(" von ").append(paths.size()).append(" Pfaden).\n");
                   } else {
@@ -1339,6 +1558,231 @@ jobs:
           }
           GVEOF
 
+          cat > app/src/main/java/com/gamevault/quest/UsbSaf.java <<'GVEOF'
+          package com.gamevault.quest;
+
+          import android.content.ContentResolver;
+          import android.content.Context;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.provider.DocumentsContract;
+          import android.webkit.MimeTypeMap;
+
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /**
+           * Zugriff auf den USB-Stick über das Android-Dateiauswahl-System (Storage Access Framework).
+           * Das ist derselbe Weg wie in der Quest-Dateien-App und braucht kein "Alle Dateien verwalten".
+           */
+          final class UsbSaf {
+              private UsbSaf() {
+              }
+
+              static class Doc {
+                  String id;
+                  String name;
+                  boolean dir;
+                  long size;
+              }
+
+              private static final String[] PROJ = {
+                      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                      DocumentsContract.Document.COLUMN_MIME_TYPE,
+                      DocumentsContract.Document.COLUMN_SIZE};
+
+              static Uri tree(Context c) {
+                  String s = Vault.sp(c).getString("usbtree", null);
+                  return s == null ? null : Uri.parse(s);
+              }
+
+              static void setTree(Context c, Uri u) {
+                  if (u == null) Vault.sp(c).edit().remove("usbtree").apply();
+                  else Vault.sp(c).edit().putString("usbtree", u.toString()).apply();
+              }
+
+              static String rootId(Uri tree) {
+                  return DocumentsContract.getTreeDocumentId(tree);
+              }
+
+              static Uri docUri(Uri tree, String id) {
+                  return DocumentsContract.buildDocumentUriUsingTree(tree, id);
+              }
+
+              private static Doc read(Cursor cu) {
+                  Doc d = new Doc();
+                  d.id = cu.getString(0);
+                  d.name = cu.getString(1);
+                  d.dir = DocumentsContract.Document.MIME_TYPE_DIR.equals(cu.getString(2));
+                  d.size = cu.isNull(3) ? -1 : cu.getLong(3);
+                  return d;
+              }
+
+              static List<Doc> list(Context c, Uri tree, String parentId) throws IOException {
+                  List<Doc> out = new ArrayList<>();
+                  Uri ch = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
+                  try (Cursor cu = c.getContentResolver().query(ch, PROJ, null, null, null)) {
+                      if (cu == null) throw new IOException("Der Stick liefert keine Dateiliste (nicht verbunden oder Erlaubnis weg?)");
+                      while (cu.moveToNext()) out.add(read(cu));
+                  } catch (SecurityException e) {
+                      throw new IOException("Keine Erlaubnis für den Stick. Bitte 'USB-Stick wählen' erneut ausführen. (" + e.getMessage() + ")");
+                  } catch (IllegalArgumentException e) {
+                      throw new IOException("Stick nicht verfügbar: " + e.getMessage());
+                  }
+                  return out;
+              }
+
+              static Doc child(Context c, Uri tree, String parentId, String name) throws IOException {
+                  for (Doc d : list(c, tree, parentId)) if (name.equals(d.name)) return d;
+                  return null;
+              }
+
+              static Doc stat(Context c, Uri tree, String id) {
+                  try (Cursor cu = c.getContentResolver().query(docUri(tree, id), PROJ, null, null, null)) {
+                      if (cu != null && cu.moveToFirst()) return read(cu);
+                  } catch (Exception ignored) {
+                  }
+                  return null;
+              }
+
+              static String ensureDir(Context c, Uri tree, String parentId, String name) throws IOException {
+                  Doc d = child(c, tree, parentId, name);
+                  if (d != null) {
+                      if (!d.dir) throw new IOException("Auf dem Stick ist '" + name + "' eine Datei, kein Ordner");
+                      return d.id;
+                  }
+                  try {
+                      Uri u = DocumentsContract.createDocument(c.getContentResolver(), docUri(tree, parentId),
+                              DocumentsContract.Document.MIME_TYPE_DIR, name);
+                      if (u == null) throw new IOException("Ordner nicht anlegbar: " + name);
+                      return DocumentsContract.getDocumentId(u);
+                  } catch (IOException e) {
+                      throw e;
+                  } catch (Exception e) {
+                      throw new IOException("Ordner nicht anlegbar: " + name + " (" + e.getMessage() + ")");
+                  }
+              }
+
+              /** Geht Ordner für Ordner nach unten. Mit create=false liefert null, wenn etwas fehlt. */
+              static String walk(Context c, Uri tree, String startId, List<String> segs, boolean create) throws IOException {
+                  String id = startId;
+                  for (String s : segs) {
+                      if (s.isEmpty()) continue;
+                      if (create) {
+                          id = ensureDir(c, tree, id, s);
+                      } else {
+                          Doc d = child(c, tree, id, s);
+                          if (d == null || !d.dir) return null;
+                          id = d.id;
+                      }
+                  }
+                  return id;
+              }
+
+              static String createFile(Context c, Uri tree, String parentId, String name) throws IOException {
+                  String ext = name.contains(".") ? name.substring(name.lastIndexOf('.') + 1).toLowerCase() : "";
+                  String mime = ext.isEmpty() ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                  if (mime == null) mime = "application/octet-stream";
+                  Uri u;
+                  try {
+                      u = DocumentsContract.createDocument(c.getContentResolver(), docUri(tree, parentId), mime, name);
+                  } catch (Exception e) {
+                      throw new IOException("Datei nicht anlegbar: " + name + " (" + e.getMessage() + ")");
+                  }
+                  if (u == null) throw new IOException("Datei nicht anlegbar: " + name);
+                  String id = DocumentsContract.getDocumentId(u);
+                  Doc d = stat(c, tree, id);
+                  if (d != null && !name.equals(d.name)) {
+                      // Der Stick hat evtl. eine Endung angehängt (z.B. .bin): zurückbenennen.
+                      Uri r = null;
+                      try {
+                          r = DocumentsContract.renameDocument(c.getContentResolver(), docUri(tree, id), name);
+                      } catch (Exception e) {
+                          Lg.e("USB: Umbenennen fehlgeschlagen", e);
+                      }
+                      if (r != null) id = DocumentsContract.getDocumentId(r);
+                      Doc d2 = stat(c, tree, id);
+                      if (d2 == null || !name.equals(d2.name)) {
+                          delete(c, tree, id);
+                          throw new IOException("Name auf dem Stick falsch: '" + (d2 == null ? d.name : d2.name)
+                                  + "' statt '" + name + "'");
+                      }
+                  }
+                  return id;
+              }
+
+              static void delete(Context c, Uri tree, String id) throws IOException {
+                  boolean ok;
+                  try {
+                      ok = DocumentsContract.deleteDocument(c.getContentResolver(), docUri(tree, id));
+                  } catch (Exception e) {
+                      throw new IOException("Löschen auf dem Stick fehlgeschlagen: " + e.getMessage());
+                  }
+                  if (!ok) throw new IOException("Löschen auf dem Stick fehlgeschlagen");
+              }
+
+              static long treeSize(Context c, Uri tree, Doc d) throws IOException {
+                  if (!d.dir) return d.size < 0 ? 0 : d.size;
+                  long s = 0;
+                  for (Doc x : list(c, tree, d.id)) s += treeSize(c, tree, x);
+                  return s;
+              }
+
+              static InputStream in(Context c, Uri tree, String id) throws IOException {
+                  InputStream s = c.getContentResolver().openInputStream(docUri(tree, id));
+                  if (s == null) throw new IOException("Datei auf dem Stick nicht lesbar");
+                  return s;
+              }
+
+              static OutputStream out(Context c, Uri tree, String id) throws IOException {
+                  OutputStream s = c.getContentResolver().openOutputStream(docUri(tree, id), "wt");
+                  if (s == null) throw new IOException("Datei auf dem Stick nicht schreibbar");
+                  return s;
+              }
+
+              /** Kurzer Test: Ordner, Datei schreiben, Größe prüfen, zurücklesen, alles löschen. */
+              static void probe(Context c, long bytes) throws IOException {
+                  Uri tree = tree(c);
+                  if (tree == null) throw new IOException("kein Stick per 'USB-Stick wählen' ausgewählt");
+                  String dir = ensureDir(c, tree, rootId(tree), "_usbtest");
+                  try {
+                      String id = createFile(c, tree, dir, "test.bin");
+                      byte[] buf = new byte[(int) Math.min(bytes, 4 << 20)];
+                      for (int i = 0; i < buf.length; i++) buf[i] = (byte) (i * 31 + 7);
+                      try (OutputStream o = out(c, tree, id)) {
+                          for (long w = 0; w < bytes; w += buf.length) o.write(buf, 0, (int) Math.min(buf.length, bytes - w));
+                      }
+                      Doc d = stat(c, tree, id);
+                      if (d == null || d.size != bytes) {
+                          throw new IOException("Größe auf dem Stick " + (d == null ? "unbekannt" : d.size) + " statt " + bytes);
+                      }
+                      long tot = 0;
+                      byte first = 0;
+                      try (InputStream in = in(c, tree, id)) {
+                          byte[] b = new byte[1 << 20];
+                          int n;
+                          while ((n = in.read(b)) > 0) {
+                              if (tot == 0) first = b[0];
+                              tot += n;
+                          }
+                      }
+                      if (tot != bytes) throw new IOException("Gelesen " + tot + " statt " + bytes);
+                      if (first != (byte) 7) throw new IOException("Inhalt beim Zurücklesen falsch");
+                  } finally {
+                      try {
+                          delete(c, tree, dir);
+                      } catch (Exception e) {
+                          Lg.i("USB-Probe: Aufräumen: " + e.getMessage());
+                      }
+                  }
+              }
+          }
+          GVEOF
+
           cat > app/src/main/java/com/gamevault/quest/MoverService.java <<'GVEOF'
           package com.gamevault.quest;
 
@@ -1348,6 +1792,7 @@ jobs:
           import android.app.PendingIntent;
           import android.app.Service;
           import android.content.Intent;
+          import android.net.Uri;
           import android.os.IBinder;
           import android.os.PowerManager;
 
@@ -1386,6 +1831,7 @@ jobs:
               public void onCreate() {
                   super.onCreate();
                   Lg.init(this);
+                  Vault.init(this);
               }
 
               @Override
@@ -1447,10 +1893,17 @@ jobs:
                       Vault.Game g = Vault.find(this, pkg);
                       if (g == null) throw new IOException("Spiel nicht konfiguriert");
                       Lg.i("Ordner: " + g.paths);
-                      List<File> usbs = Vault.usbVolumes(this);
-                      if (usbs.isEmpty()) throw new IOException("Kein USB-Stick gefunden (eingesteckt und eingebunden?)");
-                      File usb = usbs.get(0);
-                      Lg.i("USB: " + usb.getPath());
+                      File usb = null;
+                      if (UsbSaf.tree(this) != null) {
+                          Uri tree = UsbSaf.tree(this);
+                          Lg.i("USB (Dateiauswahl): " + tree);
+                          UsbSaf.list(this, tree, UsbSaf.rootId(tree)); // wirft, wenn Stick/Erlaubnis fehlt
+                      } else {
+                          List<File> usbs = Vault.usbVolumes(this);
+                          if (usbs.isEmpty()) throw new IOException("Kein USB-Stick gefunden (eingesteckt und eingebunden?)");
+                          usb = usbs.get(0);
+                          Lg.i("USB (Pfad): " + usb.getPath());
+                      }
                       ensureAdb();
                       Vault.setPending(this, pkg, action);
                       boolean play = ACTION_PLAY.equals(action);
@@ -1515,7 +1968,7 @@ jobs:
                   };
                   update(prefix + "0%", 0);
                   List<String> warn = new ArrayList<>();
-                  Vault.transfer(g, usb, toStage, t, warn);
+                  Vault.transfer(this, g, usb, toStage, t, warn);
                   if (!warn.isEmpty()) {
                       Lg.i("Warnungen: " + warn);
                       throw new IOException(String.join("\n", warn));
@@ -1637,6 +2090,7 @@ jobs:
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   Lg.init(this);
+                  Vault.init(this);
                   Lg.i("=== GameVault 2.1 gestartet | Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT
                           + ") | " + Build.MODEL + " | Dateizugriff=" + Environment.isExternalStorageManager() + " ===");
 
@@ -1724,8 +2178,11 @@ jobs:
                   sb.append(Adb.connected ? "✔" : "✘").append(" ADB verbunden");
                   if (!Adb.connected && !Adb.lastError.isEmpty()) sb.append(" (").append(Adb.lastError).append(")");
                   sb.append('\n');
-                  if (usb.isEmpty()) {
-                      sb.append("✘ Kein USB-Stick gefunden");
+                  android.net.Uri safTree = UsbSaf.tree(this);
+                  if (safTree != null) {
+                      sb.append("✔ USB (Dateiauswahl): ").append(UsbSaf.rootId(safTree));
+                  } else if (usb.isEmpty()) {
+                      sb.append("✘ Kein USB-Stick gewählt (Button 'USB-Stick wählen')");
                   } else {
                       File u = usb.get(0);
                       sb.append("✔ USB: ").append(u.getPath()).append("  frei ").append(Vault.fmt(u.getUsableSpace()));
@@ -1852,30 +2309,84 @@ jobs:
                   }
               }
 
+              private static final int REQ_TREE = 77;
+
               private void chooseUsb() {
                   final List<File> cands = Vault.usbCandidates(this);
                   final List<String> labels = new ArrayList<>();
-                  labels.add("Automatisch erkennen");
+                  labels.add("Stick per Dateiauswahl wählen (empfohlen)");
+                  labels.add("Auswahl löschen (Pfad-Modus, automatisch)");
                   for (File f : cands) {
-                      labels.add(f.getPath() + "\nfrei " + Vault.fmt(f.getUsableSpace())
+                      labels.add("Pfad-Modus: " + f.getPath() + "\nfrei " + Vault.fmt(f.getUsableSpace())
                               + (f.canWrite() ? "  · schreibbar" : "  · nicht schreibbar"));
                   }
-                  String cur = Vault.sp(this).getString("usbpath", null);
+                  android.net.Uri t = UsbSaf.tree(this);
+                  String cur = t != null ? "Dateiauswahl " + UsbSaf.rootId(t) : Vault.sp(this).getString("usbpath", "automatisch");
                   new AlertDialog.Builder(this)
-                          .setTitle("USB-Stick wählen" + (cur == null ? "" : " (jetzt: " + cur + ")"))
+                          .setTitle("USB-Stick (jetzt: " + cur + ")")
                           .setItems(labels.toArray(new String[0]), (d, which) -> {
                               if (which == 0) {
+                                  pickTree();
+                                  return;
+                              }
+                              UsbSaf.setTree(this, null);
+                              if (which == 1) {
                                   Vault.sp(this).edit().remove("usbpath").apply();
                                   toast("Automatische Erkennung");
                               } else {
-                                  Vault.sp(this).edit().putString("usbpath", cands.get(which - 1).getPath()).apply();
-                                  toast("Gewählt: " + cands.get(which - 1).getPath());
+                                  Vault.sp(this).edit().putString("usbpath", cands.get(which - 2).getPath()).apply();
+                                  toast("Gewählt: " + cands.get(which - 2).getPath());
                               }
                               Lg.i("USB-Auswahl: " + Vault.sp(this).getString("usbpath", "automatisch"));
                               refresh();
                           })
                           .setNegativeButton("Abbrechen", null)
                           .show();
+              }
+
+              private void pickTree() {
+                  new AlertDialog.Builder(this)
+                          .setTitle("Stick auswählen")
+                          .setMessage("Es öffnet sich die Dateiauswahl. Öffne dort deinen USB-Stick, lege (falls nötig) "
+                                  + "über das Ordner-Symbol einen Ordner 'GameVault' an, öffne ihn und tippe auf "
+                                  + "'Diesen Ordner verwenden' bzw. 'Zugriff erlauben'. Alle Spieldaten liegen dann dort.")
+                          .setPositiveButton("Weiter", (d, w) -> {
+                              try {
+                                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                          | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                                          | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                                  startActivityForResult(i, REQ_TREE);
+                              } catch (Exception e) {
+                                  Lg.e("Dateiauswahl nicht startbar", e);
+                                  toast("Die Quest hat keine Dateiauswahl für Ordner. Nutze den Pfad-Modus in der Liste.");
+                              }
+                          })
+                          .setNegativeButton("Abbrechen", null)
+                          .show();
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req != REQ_TREE) return;
+                  if (res != RESULT_OK || data == null || data.getData() == null) {
+                      Lg.i("Dateiauswahl abgebrochen (res=" + res + ")");
+                      toast("Nichts gewählt");
+                      return;
+                  }
+                  android.net.Uri u = data.getData();
+                  try {
+                      getContentResolver().takePersistableUriPermission(u,
+                              Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                  } catch (Exception e) {
+                      Lg.e("Dauerhafte Erlaubnis nicht speicherbar", e);
+                  }
+                  UsbSaf.setTree(this, u);
+                  Vault.sp(this).edit().remove("usbpath").apply();
+                  Lg.i("USB-Auswahl per Dateiauswahl: " + u);
+                  toast("Stick gewählt. Als Nächstes 'USB-Test' tippen.");
+                  refresh();
               }
 
               private void runSelfTest() {
@@ -1968,7 +2479,7 @@ jobs:
 
               private void startJob(String action, String pkg) {
                   if (MoverService.busy) return;
-                  if (!Environment.isExternalStorageManager()) {
+                  if (UsbSaf.tree(this) == null && !Environment.isExternalStorageManager()) {
                       toast("Dateizugriff fehlt – versuche ihn über ADB zu erteilen…");
                       new Thread(() -> {
                           if (!Adb.up(this)) Adb.connectSmart(this, Vault.sp(this).getInt("adbport", 0));
@@ -2101,7 +2612,7 @@ jobs:
                   while (s.startsWith("/")) s = s.substring(1);
                   while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
                   if (s.isEmpty() || s.contains("..") || !s.contains("/")) return null;
-                  if (s.startsWith(Vault.VAULT_DIR) || s.startsWith(Vault.STAGE_DIR)) return null;
+                  if (s.startsWith(Vault.VAULT_DIR) || s.startsWith(Vault.STAGE_DIR) || s.startsWith("Android/data/com.gamevault")) return null;
                   return s;
               }
 
@@ -2130,7 +2641,20 @@ jobs:
                               }
                           }
                           String onUsb = "–";
-                          if (!usb.isEmpty()) {
+                          if (UsbSaf.tree(this) != null) {
+                              try {
+                                  android.net.Uri tr = UsbSaf.tree(this);
+                                  List<String> segs = new ArrayList<>();
+                                  segs.add(g.pkg);
+                                  for (String x : rel.split("/")) if (!x.isEmpty()) segs.add(x);
+                                  String last = segs.remove(segs.size() - 1);
+                                  String par = UsbSaf.walk(this, tr, UsbSaf.rootId(tr), segs, false);
+                                  UsbSaf.Doc dd = par == null ? null : UsbSaf.child(this, tr, par, last);
+                                  if (dd != null) onUsb = Vault.fmt(UsbSaf.treeSize(this, tr, dd));
+                              } catch (Exception e) {
+                                  onUsb = "Fehler: " + e.getMessage();
+                              }
+                          } else if (!usb.isEmpty()) {
                               File u = new File(usb.get(0), Vault.VAULT_DIR + "/" + g.pkg + "/" + rel);
                               if (u.exists()) onUsb = Vault.fmt(Vault.treeSize(u));
                           }
