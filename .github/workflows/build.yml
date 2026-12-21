@@ -72,8 +72,8 @@ jobs:
                   applicationId "com.gamevault.quest"
                   minSdk 30
                   targetSdk 32
-                  versionCode 3
-                  versionName "2.1"
+                  versionCode 5
+                  versionName "2.3"
               }
 
               compileOptions {
@@ -459,6 +459,7 @@ jobs:
                       raw(c, "echo ok", true);
                       connected = true;
                       lastError = "";
+                      ensureGrants(c);
                   } catch (Exception e) {
                       connected = false;
                       lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
@@ -521,6 +522,33 @@ jobs:
                   }
                   Lg.i("ADB: keine Verbindung möglich (" + lastError + ")");
                   return false;
+              }
+
+              private static boolean grantBusy;
+
+              /** Stellt sicher, dass die App 'Alle Dateien verwalten' hat (auch wenn ADB schon verbunden war). */
+              static void ensureGrants(Context c) {
+                  if (grantBusy) return;
+                  grantBusy = true;
+                  try {
+                      if (hasAllFiles()) return;
+                      Lg.i("ADB: Dateizugriff fehlt, vergebe Rechte per Shell");
+                      afterConnect(c);
+                      for (int i = 0; i < 10 && !hasAllFiles(); i++) Thread.sleep(300);
+                      Lg.i("ADB: Dateizugriff jetzt = " + hasAllFiles());
+                  } catch (Exception e) {
+                      Lg.i("ADB: ensureGrants: " + e.getMessage());
+                  } finally {
+                      grantBusy = false;
+                  }
+              }
+
+              static boolean hasAllFiles() {
+                  try {
+                      return android.os.Environment.isExternalStorageManager();
+                  } catch (Throwable t) {
+                      return false;
+                  }
               }
 
               static void afterConnect(Context c) {
@@ -588,6 +616,10 @@ jobs:
                           + "if [ -e \"$D\" ]; then cp -a \"$S/.\" \"$D/\" && rm -rf \"$S\"; "
                           + "else mv \"$S\" \"$D\"; fi; "
                           + "fi";
+                  if (dst.startsWith("/sdcard/" + Vault.STAGE_DIR + "/")) {
+                      // Zwischenordner für die App les-/schreibbar machen (Besitzer bleibt sonst 'shell')
+                      s = "(" + s + ") && { chmod -R a+rwX " + q(dst) + " 2>/dev/null; true; }";
+                  }
                   sh(c, s);
               }
 
@@ -1026,6 +1058,200 @@ jobs:
           }
           GVEOF
           mkdir -p app/src/main/java/com/gamevault/quest
+          cat > app/src/main/java/com/gamevault/quest/UsbTest.java <<'GVEOF'
+          package com.gamevault.quest;
+
+          import android.content.Context;
+          import android.os.Build;
+          import android.os.Environment;
+
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.FileReader;
+          import java.io.IOException;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.LinkedHashSet;
+          import java.util.List;
+          import java.util.Set;
+
+          /**
+           * Prüft, ob die App auf den USB-Stick schreiben kann. Kein ADB nötig. Getestet werden alle
+           * gefundenen Pfade des Sticks: Ordner anlegen, kleine Datei, Umbenennen (wie bei .vpart),
+           * 64-MB-Datei, Löschen. Zusätzlich (falls ADB verbunden) schreibt auch die Shell testweise.
+           */
+          final class UsbTest {
+              private UsbTest() {
+              }
+
+              interface Step {
+                  void run() throws Exception;
+              }
+
+              private static boolean step(StringBuilder sb, String name, Step s) {
+                  try {
+                      s.run();
+                      sb.append("  ✔ ").append(name).append('\n');
+                      Lg.i("USBTEST ok: " + name);
+                      return true;
+                  } catch (Throwable e) {
+                      sb.append("  ✘ ").append(name).append("\n      ").append(e.getClass().getSimpleName())
+                              .append(": ").append(e.getMessage()).append('\n');
+                      Lg.e("USBTEST FEHLER: " + name, e);
+                      return false;
+                  }
+              }
+
+              private static String mountLine(String path) {
+                  String best = "";
+                  try (BufferedReader r = new BufferedReader(new FileReader("/proc/mounts"))) {
+                      String l;
+                      while ((l = r.readLine()) != null) {
+                          String[] p = l.split(" ");
+                          if (p.length < 4) continue;
+                          if (path.equals(p[1]) || path.startsWith(p[1] + "/")) {
+                              if (p[1].length() >= best.length()) best = l;
+                          }
+                      }
+                  } catch (Exception e) {
+                      return "(nicht lesbar: " + e.getMessage() + ")";
+                  }
+                  return best.isEmpty() ? "(kein Eintrag)" : best;
+              }
+
+              private static List<String> candidates(Context c) {
+                  Set<String> out = new LinkedHashSet<>();
+                  for (File v : Vault.usbVolumes(c)) {
+                      out.add(v.getPath());
+                      String n = v.getName();
+                      if (n.matches("[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}") || n.length() > 8) {
+                          out.add("/storage/" + n);
+                          out.add("/mnt/media_rw/" + n);
+                      }
+                  }
+                  List<String> res = new ArrayList<>();
+                  for (String s : out) if (new File(s).exists()) res.add(s);
+                  return res;
+              }
+
+              private static void writeText(File f, String s) throws IOException {
+                  try (FileOutputStream o = new FileOutputStream(f)) {
+                      o.write(s.getBytes(StandardCharsets.UTF_8));
+                      o.getFD().sync();
+                  }
+              }
+
+              private static String readText(File f) throws IOException {
+                  try (FileInputStream in = new FileInputStream(f)) {
+                      byte[] b = new byte[4096];
+                      int n = in.read(b);
+                      return n <= 0 ? "" : new String(b, 0, n, StandardCharsets.UTF_8);
+                  }
+              }
+
+              static String run(Context c) {
+                  StringBuilder sb = new StringBuilder();
+                  Lg.i("USBTEST gestartet");
+                  boolean mgr = false;
+                  try {
+                      mgr = Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager();
+                  } catch (Throwable ignored) {
+                  }
+                  sb.append("Alle Dateien verwalten: ").append(mgr ? "JA" : "NEIN").append('\n');
+                  Lg.i("USBTEST isExternalStorageManager=" + mgr);
+
+                  List<String> paths = candidates(c);
+                  if (paths.isEmpty()) {
+                      sb.append("\n✘ Kein USB-Stick gefunden (nicht eingebunden?).\n");
+                      Lg.i("USBTEST kein Stick");
+                      Lg.export();
+                      return sb.toString();
+                  }
+                  int okPaths = 0;
+                  for (String root : paths) {
+                      final File r = new File(root);
+                      sb.append("\nPfad: ").append(root).append('\n');
+                      String ml = mountLine(root);
+                      sb.append("  Mount: ").append(ml).append('\n');
+                      Lg.i("USBTEST Pfad " + root + " mount=" + ml);
+                      sb.append("  lesbar=").append(r.canRead()).append("  schreibbar(canWrite)=").append(r.canWrite())
+                              .append("  frei=").append(Vault.fmt(r.getUsableSpace())).append('\n');
+
+                      final File dir = new File(r, Vault.VAULT_DIR + "/_usbtest");
+                      final File small = new File(dir, "klein.txt");
+                      final File part = new File(dir, "gross.bin.vpart");
+                      final File fin = new File(dir, "gross.bin");
+                      final long big = 64L << 20;
+
+                      boolean ok = step(sb, "Ordner anlegen (" + Vault.VAULT_DIR + "/_usbtest)", () -> {
+                          if (!dir.exists() && !dir.mkdirs()) throw new IOException("mkdirs fehlgeschlagen: " + dir);
+                      });
+                      if (ok) ok = step(sb, "Kleine Datei schreiben und zurücklesen", () -> {
+                          writeText(small, "GameVault-Test");
+                          String t = readText(small);
+                          if (!"GameVault-Test".equals(t)) throw new IOException("falscher Inhalt: '" + t + "'");
+                      });
+                      if (ok) ok = step(sb, "64-MB-Datei schreiben (.vpart)", () -> {
+                          byte[] buf = new byte[4 << 20];
+                          for (int i = 0; i < buf.length; i++) buf[i] = (byte) (i * 31);
+                          try (FileOutputStream o = new FileOutputStream(part)) {
+                              for (long w = 0; w < big; w += buf.length) o.write(buf);
+                              o.getFD().sync();
+                          }
+                          if (part.length() != big) throw new IOException("Größe " + part.length() + " statt " + big);
+                      });
+                      if (ok) ok = step(sb, "Umbenennen .vpart -> fertig", () -> {
+                          if (!part.renameTo(fin)) throw new IOException("renameTo fehlgeschlagen");
+                          if (!fin.exists() || fin.length() != big) throw new IOException("Datei danach falsch");
+                      });
+                      if (ok) ok = step(sb, "64-MB-Datei lesen", () -> {
+                          long tot = 0;
+                          byte[] buf = new byte[4 << 20];
+                          try (FileInputStream in = new FileInputStream(fin)) {
+                              int n;
+                              while ((n = in.read(buf)) > 0) tot += n;
+                          }
+                          if (tot != big) throw new IOException("gelesen " + tot + " statt " + big);
+                      });
+                      step(sb, "Aufräumen (Testdateien löschen)", () -> {
+                          File[] l = dir.listFiles();
+                          if (l != null) for (File f : l) if (!f.delete()) throw new IOException("nicht löschbar: " + f);
+                          if (dir.exists() && !dir.delete()) throw new IOException("Ordner nicht löschbar: " + dir);
+                      });
+                      if (ok) okPaths++;
+                      sb.append(ok ? "  => dieser Pfad funktioniert\n" : "  => dieser Pfad funktioniert NICHT\n");
+                  }
+
+                  if (Adb.connected) {
+                      sb.append("\nShell-Vergleich (ADB verbunden):\n");
+                      final String root = paths.get(0);
+                      step(sb, "Shell schreibt Datei auf " + root, () -> {
+                          String t = root + "/" + Vault.VAULT_DIR + "/_usbtest_shell";
+                          String out = Adb.sh(c, "mkdir -p " + Adb.q(t) + " && echo x > " + Adb.q(t + "/s.txt")
+                                  + " && ls -la " + Adb.q(t) + "; rm -rf " + Adb.q(t));
+                          Lg.i("USBTEST Shell: " + out.replace('\n', ' '));
+                      });
+                  } else {
+                      sb.append("\n(Shell-Vergleich übersprungen: ADB nicht verbunden)\n");
+                  }
+
+                  sb.append('\n');
+                  if (okPaths > 0) {
+                      sb.append("Ergebnis: Schreiben auf den USB-Stick funktioniert (").append(okPaths)
+                              .append(" von ").append(paths.size()).append(" Pfaden).\n");
+                  } else {
+                      sb.append("Ergebnis: FEHLER. Die App kann nicht auf den Stick schreiben. "
+                              + "Die Fehlermeldung beim ✘ zeigt den Grund. Bitte schick sie mir.\n");
+                  }
+                  Lg.i("USBTEST Ergebnis okPaths=" + okPaths);
+                  Lg.export();
+                  return sb.toString();
+              }
+          }
+          GVEOF
+
           cat > app/src/main/java/com/gamevault/quest/MoverService.java <<'GVEOF'
           package com.gamevault.quest;
 
@@ -1352,6 +1578,7 @@ jobs:
                   LinearLayout rowA = row();
                   rowA.addView(smallBtn("ADB verbinden", false, v -> connectDialog()), w());
                   rowA.addView(smallBtn("Selbsttest", false, v -> runSelfTest()), w());
+                  rowA.addView(smallBtn("USB-Test", false, v -> runUsbTest()), w());
                   root.addView(rowA, lp());
 
                   LinearLayout rowB = row();
@@ -1526,6 +1753,18 @@ jobs:
                           refresh();
                           showText("Selbsttest", res, true);
                       });
+                  }).start();
+              }
+
+              private void runUsbTest() {
+                  if (MoverService.busy) {
+                      toast("Es läuft gerade ein Vorgang.");
+                      return;
+                  }
+                  toast("USB-Test läuft…");
+                  new Thread(() -> {
+                      final String res = UsbTest.run(this);
+                      runOnUiThread(() -> showText("USB-Test", res, true));
                   }).start();
               }
 
